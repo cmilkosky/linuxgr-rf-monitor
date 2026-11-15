@@ -125,6 +125,11 @@ ASR_KEY = os.environ.get("RF_SCANNER_ASR_KEY", "").strip()
 # bands. Comma-separated "lo-hi" ranges in Hz; empty string disables the guard.
 ASR_SKIP_HZ = os.environ.get("RF_SCANNER_ASR_SKIP_HZ", "162.400e6-162.550e6")
 KEEP_SILENT = os.environ.get("RF_SCANNER_KEEP_SILENT", "1") not in ("0", "false", "no")
+# Stored audio is 48 kHz PCM WAV (96 kB/s) plus a 64 kbps MP3 (8 kB/s) of the same
+# clip - 12x the bytes for a second copy nobody decodes, since ASR runs off a temp
+# WAV before the artifact is written. Default: keep the MP3 only. Set
+# RF_SCANNER_KEEP_WAV=1 to keep the PCM master as well.
+KEEP_WAV = os.environ.get("RF_SCANNER_KEEP_WAV", "0") not in ("0", "false", "no")
 FRAME = 32768
 _last: dict[int, float] = {}
 
@@ -651,8 +656,14 @@ def record(entry: dict, freq_hz: int, level: dict, audio: np.ndarray, mode: str,
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     wav = out_dir / f"audio-{mode}-{int(freq_hz // 1000)}kHz-{stamp}.wav"
     info = cap.write_wav(audio, wav)
-    cap._to_mp3(wav, wav.with_suffix(".mp3"))
-    store.add_artifact(episode_id, f"audio-{mode}", wav, size=info["bytes"])
+    mp3 = wav.with_suffix(".mp3")
+    cap._to_mp3(wav, mp3)
+    if KEEP_WAV:
+        store.add_artifact(episode_id, f"audio-{mode}", wav, size=info["bytes"])
+    else:
+        # Register the MP3 so the console player, the purge ledger and the bundle
+        # download all point at the file that actually survives.
+        store.add_artifact(episode_id, f"audio-{mode}", mp3, size=mp3.stat().st_size)
     if text:
         txt = out_dir / f"transcript-{int(freq_hz // 1000)}kHz-{stamp}.txt"
         txt.write_text(text + "\n", encoding="utf-8")
@@ -662,9 +673,16 @@ def record(entry: dict, freq_hz: int, level: dict, audio: np.ndarray, mode: str,
     # a scanner recording is invisible in the UI even though the DB row exists.
     plain_wav = out_dir / f"audio-{mode}.wav"
     plain_mp3 = out_dir / f"audio-{mode}.mp3"
-    if plain_wav.resolve() != wav.resolve():
+    if KEEP_WAV and plain_wav.resolve() != wav.resolve():
         shutil.copyfile(wav, plain_wav)
-    shutil.copyfile(wav.with_suffix(".mp3"), plain_mp3)
+    if plain_mp3.resolve() != mp3.resolve():
+        # Hardlink rather than copy: the console needs the plain name, and a link
+        # costs no extra bytes on disk.
+        plain_mp3.unlink(missing_ok=True)
+        try:
+            os.link(mp3, plain_mp3)
+        except OSError:
+            shutil.copyfile(mp3, plain_mp3)
     if iq is not None and centre_hz:
         try:
             cap.spectrogram_png(iq, RATE, centre_hz, out_dir / "spectrum.png")
@@ -678,7 +696,8 @@ def record(entry: dict, freq_hz: int, level: dict, audio: np.ndarray, mode: str,
         "features": {"peak_frequency_mhz": round(freq_hz / 1e6, 6), "snr_db": snr,
                      "floor_db": level["floor_db"], "speech_pct": speech_pct,
                      "mode": mode, "likely": likely, "label": entry.get("label")},
-        "audio": {mode: {"wav": plain_wav.name, "mp3": plain_mp3.name}},
+        "audio": {mode: {"wav": plain_wav.name if KEEP_WAV else None,
+                        "mp3": plain_mp3.name}},
         "duration_seconds": round(audio.size / 48_000, 2),
         "transcript": text[:4000],
     }
@@ -701,6 +720,9 @@ def record(entry: dict, freq_hz: int, level: dict, audio: np.ndarray, mode: str,
         + (f" speech={speech_pct:.1f}%" if vad else "")
         + (f" '{text[:80]}'" if text else "")
         + (f" {hits[0].get('decode_type')}:{hits[0].get('line','')[:60]}" if hits else ""))
+    if not KEEP_WAV:
+        # Everything that needed PCM (ASR, decoders, voice gate) ran before this point.
+        wav.unlink(missing_ok=True)
     return episode_id
 
 
