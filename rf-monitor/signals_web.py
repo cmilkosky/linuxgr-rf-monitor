@@ -14,6 +14,9 @@ import io
 import json
 import math
 import os
+import shutil
+import tarfile
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -22,6 +25,7 @@ from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
+from starlette.background import BackgroundTask
 
 import signals_store as store
 import rf_watchlist
@@ -96,6 +100,7 @@ td.num { font-variant-numeric:tabular-nums; white-space:nowrap; }
 .pill.new { border-color:#77613c; color:var(--hot); background:#20231f; }
 .pill.known { border-color:#3a4a58; color:var(--muted); }
 .pill.dec { border-color:#2f6b4a; color:var(--good); }
+.pill.pin { border-color:#77613c; color:var(--hot); background:#20231f; }
 .empty { color:var(--muted); font-size:13px; padding:10px 2px; font-style:italic; }
 form.filters { display:flex; flex-wrap:wrap; gap:10px; align-items:flex-end; background:var(--panel);
                border:1px solid var(--line); border-radius:8px; padding:12px; margin-bottom:16px; }
@@ -223,6 +228,7 @@ def shell(title: str, body: str, *, active: str = "signals", refresh: int = 0) -
   <h1>RF Monitor · Signals</h1>
   <nav>
     {nav_item("signals", "/", "Signals")}
+    {nav_item("favorites", "/favorites", "★ Favorites")}
     {nav_item("spectrum", "/spectrum", "Spectrum")}
     {nav_item("watchlist", "/watchlist", "Watchlist")}
     {nav_item("adsb", "/adsb", "ADS-B")}
@@ -529,8 +535,20 @@ def render_detail(episode: dict[str, Any]) -> str:
         media.append(f'<div class="panel"><h3>Raw IQ</h3><a class="btn" href="/signals/artifact/{int(episode["id"])}/{esc(name)}">'
                      f'download {esc(name)}</a></div>')
     if not media:
-        media.append('<div class="panel"><h3>Sample</h3><div class="empty">No capture stored for this signal yet — '
-                     'it has not been picked up by the characterizer.</div></div>')
+        purged = episode.get("purged") or []
+        if purged:
+            purged_mb = sum(int(p.get("bytes") or 0) for p in purged) / 1e6
+            media.append(
+                f'<div class="panel"><h3>Sample</h3><div class="empty">'
+                f'Audio was evicted by the {store.CAP_BYTES / 1e9:.2f} GB artifact cap — '
+                f'{len(purged)} files ({purged_mb:.1f} MB) were deleted, so this capture cannot be '
+                f'played back. The transcript below survived because it is a database row. '
+                f'Favorite a recording to keep it out of the cap.'
+                f'</div></div>'
+            )
+        else:
+            media.append('<div class="panel"><h3>Sample</h3><div class="empty">No capture stored for this signal yet — '
+                         'it has not been picked up by the characterizer.</div></div>')
 
     if episode.get("decode_status") == "decoded":
         media.append(f'<div class="panel"><h3>Decoded</h3><pre class="text">{esc(episode.get("decoded_summary"))}</pre></div>')
@@ -594,6 +612,30 @@ def render_detail(episode: dict[str, Any]) -> str:
                         f'{"enabled" if already.get("enabled") else "disabled"}</span>')
     else:
         already_html = ""
+    episode_id = int(episode["id"])
+    episode_dir = store.ARTIFACT_DIR / str(episode_id)
+    has_files = episode_dir.is_dir() and any(episode_dir.iterdir())
+    if episode.get("pinned"):
+        pin_state = (f'<span class="pill pin">★ favorited</span> '
+                     f'<span class="muted" style="font-size:12.5px">pinned '
+                     f'{esc(store.local_iso(episode.get("pinned_at") or ""))} · exempt from the artifact cap</span>')
+        pin_action = (f'<a class="btn" href="/signals/{episode_id}/pin?on=0&amp;back=/signals/{episode_id}">'
+                      f'remove from favorites</a>')
+    else:
+        pin_state = ('<span class="muted" style="font-size:12.5px">not favorited — this capture '
+                     'can still be evicted by the artifact cap</span>')
+        pin_action = (f'<a class="btn" href="/signals/{episode_id}/pin?on=1&amp;back=/signals/{episode_id}">'
+                      f'★ favorite this recording</a>')
+    bundle_html = (f'<a class="btn" href="/signals/{episode_id}/bundle">download bundle (.tar.gz)</a>'
+                   if has_files else
+                   '<span class="muted" style="font-size:12.5px">nothing on disk to download</span>')
+    favorite_panel = f"""
+<div class="panel"><h3>Favorite</h3>
+  <div style="margin-bottom:6px">{pin_state}</div>
+  <div class="labelRow">{pin_action} {bundle_html}</div>
+  <div class="muted" style="font-size:12.5px">Favorites are never evicted by the artifact cap and their bytes are not counted against it. Download the bundle to move a keeper off this host before doing anything else with the box.</div>
+</div>"""
+
     promote_panel = f"""
 <div class="panel"><h3>Watch this frequency?</h3>
   <div class="muted" style="font-size:12.5px">Add {esc(mhz(episode.get('freq_hz')))} to the watchlist and give it a parked radio if one is free. A frequency with no free radio is still recorded, so nothing is lost.</div>
@@ -608,6 +650,7 @@ def render_detail(episode: dict[str, Any]) -> str:
   <table><thead><tr><th>Decoder</th><th>Status</th><th>Detail</th><th>When</th></tr></thead>
   <tbody>{attempt_rows}</tbody></table>
 </div>
+{favorite_panel}
 {promote_panel}
 {label_form}"""
     return shell(f"RF Monitor · signal #{episode['id']}", body, active="signals")
@@ -701,6 +744,87 @@ def signals_detail(episode_id: int) -> HTMLResponse:
     if episode is None:
         raise HTTPException(404, "signal not found")
     return HTMLResponse(render_detail(episode))
+
+
+# --------------------------------------------------------------------------- #
+# favorites - keepers that the artifact cap must not touch
+# --------------------------------------------------------------------------- #
+def _bundle_response(episode_ids: list[int], filename: str) -> FileResponse:
+    """tar.gz of the given episode artifact dirs, removed after the response is sent."""
+    tmpdir = Path(tempfile.mkdtemp(prefix="rf-bundle-"))
+    out = tmpdir / filename
+    added = 0
+    with tarfile.open(out, "w:gz") as tar:
+        for eid in episode_ids:
+            directory = store.ARTIFACT_DIR / str(int(eid))
+            if directory.is_dir():
+                tar.add(directory, arcname=str(int(eid)))
+                added += 1
+    if not added:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+        raise HTTPException(404, "nothing on disk for those episodes")
+    return FileResponse(out, media_type="application/gzip", filename=filename,
+                        background=BackgroundTask(lambda: shutil.rmtree(tmpdir, ignore_errors=True)))
+
+
+@router.get("/signals/{episode_id}/pin")
+def signals_pin(episode_id: int, on: int = Query(1), back: str = Query("")) -> RedirectResponse:
+    if not store.set_pinned(int(episode_id), bool(on)):
+        raise HTTPException(404, "signal not found")
+    target = back if back.startswith("/signals") or back == "/favorites" else f"/signals/{int(episode_id)}"
+    return RedirectResponse(target, status_code=303)
+
+
+@router.get("/signals/{episode_id}/bundle")
+def signals_bundle(episode_id: int) -> FileResponse:
+    episode = store.get_episode(int(episode_id))
+    if episode is None:
+        raise HTTPException(404, "signal not found")
+    freq_khz = int(round(int(episode["freq_hz"]) / 1e3))
+    return _bundle_response([int(episode_id)], f"rf-ep{int(episode_id)}-{freq_khz}kHz.tar.gz")
+
+
+@router.get("/favorites/bundle")
+def favorites_bundle() -> FileResponse:
+    ids = [int(row["id"]) for row in store.pinned_episodes()]
+    if not ids:
+        raise HTTPException(404, "no favorites pinned")
+    return _bundle_response(ids, "rf-favorites.tar.gz")
+
+
+@router.get("/favorites", response_class=HTMLResponse)
+def favorites_page() -> str:
+    rows = store.pinned_episodes()
+    total = sum(int(r.get("bytes") or 0) for r in rows)
+    files = sum(int(r.get("files") or 0) for r in rows)
+    if rows:
+        body_rows = "".join(
+            f"<tr><td>★</td>"
+            f"<td><a href=\"/signals/{int(r['id'])}\">#{int(r['id'])}</a></td>"
+            f"<td class='num'>{esc(mhz(r['freq_hz']))} MHz</td>"
+            f"<td>{esc(r.get('likely') or r.get('class') or '')}</td>"
+            f"<td class='num'>{esc(store.local_iso(r.get('pinned_at') or ''))}</td>"
+            f"<td class='num'>{int(r.get('files') or 0)}</td>"
+            f"<td class='num'>{int(r.get('bytes') or 0) / 1e6:.1f} MB</td>"
+            f"<td><a class=\"btn\" href=\"/signals/{int(r['id'])}/bundle\">download</a> "
+            f"<a class=\"btn\" href=\"/signals/{int(r['id'])}/pin?on=0&amp;back=/favorites\">unfavorite</a></td></tr>"
+            for r in rows
+        )
+        table = ("<table><thead><tr><th></th><th>Signal</th><th>Frequency</th><th>Likely</th>"
+                 "<th>Pinned</th><th>Files</th><th>Size</th><th></th></tr></thead>"
+                 f"<tbody>{body_rows}</tbody></table>")
+        download_all = (f'<a class="btn" href="/favorites/bundle">download all {len(rows)} as .tar.gz</a>')
+    else:
+        table = ('<div class="empty">No favorites yet — open any signal and press '
+                 '“★ favorite this recording”.</div>')
+        download_all = ""
+    body = f"""
+<div class="blockHead"><h2>FAVORITES</h2><div class="meta">{len(rows)} pinned · {files} files · {total / 1e6:.1f} MB</div></div>
+<div class="panel"><h3>Kept recordings</h3>{table}
+  <div class="labelRow">{download_all}</div>
+  <div class="muted" style="font-size:12.5px">Pinned episodes are exempt from the {store.CAP_BYTES / 1e9:.2f} GB artifact cap and their bytes are not counted against it, so a favorite never pushes another recording out. They still occupy disk — download the bundle and move it if you want the recording off this host.</div>
+</div>"""
+    return shell("RF Monitor · favorites", body, active="favorites")
 
 
 @router.post("/signals/{episode_id}/label")

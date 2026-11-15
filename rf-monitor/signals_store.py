@@ -64,6 +64,8 @@ CREATE TABLE IF NOT EXISTS episodes (
     voice_speech_pct REAL,
     voice_max_prob  REAL,
     voice_checked_at TEXT,
+    pinned          INTEGER NOT NULL DEFAULT 0,
+    pinned_at       TEXT,
     features_json   TEXT,
     intel_json      TEXT,
     source          TEXT,
@@ -179,6 +181,8 @@ def init_db() -> None:
             ("voice_speech_pct", "ALTER TABLE episodes ADD COLUMN voice_speech_pct REAL"),
             ("voice_max_prob", "ALTER TABLE episodes ADD COLUMN voice_max_prob REAL"),
             ("voice_checked_at", "ALTER TABLE episodes ADD COLUMN voice_checked_at TEXT"),
+            ("pinned", "ALTER TABLE episodes ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0"),
+            ("pinned_at", "ALTER TABLE episodes ADD COLUMN pinned_at TEXT"),
         ):
             if name not in columns:
                 conn.execute(ddl)
@@ -445,11 +449,9 @@ def add_artifact(episode_id: int, kind: str, path: Path | str, size: int | None 
         conn.commit()
 
 
-def artifact_bytes() -> int:
+def _dir_bytes(directory: Path) -> int:
     total = 0
-    if not ARTIFACT_DIR.exists():
-        return 0
-    for root, _dirs, files in os.walk(ARTIFACT_DIR):
+    for root, _dirs, files in os.walk(directory):
         for name in files:
             try:
                 total += os.path.getsize(os.path.join(root, name))
@@ -458,27 +460,110 @@ def artifact_bytes() -> int:
     return total
 
 
-def enforce_cap(cap_bytes: int = CAP_BYTES) -> dict[str, int]:
-    """Evict artifacts oldest-first until under the cap. Episode rows survive.
+def pinned_ids() -> set[int]:
+    """Episode ids the operator marked as keepers."""
+    with connect() as conn:
+        return {int(row[0]) for row in conn.execute("SELECT id FROM episodes WHERE pinned=1")}
 
-    Raw IQ goes first (it is the biggest and least useful once features and the
-    spectrogram exist), then whole artifact directories oldest-first.
+
+def artifact_bytes() -> int:
+    """Bytes in the working set: pinned episode dirs are deliberately excluded.
+
+    A pinned episode is a keeper. If its bytes counted here, every favourite would
+    push the unpinned tree over the cap and evict everything else faster - so the
+    1 GiB cap governs the *unpinned* tree only, and pinned growth is reported
+    separately instead of being paid for by somebody else's recordings.
     """
+    total = 0
+    if not ARTIFACT_DIR.exists():
+        return 0
+    keep = pinned_ids()
+    for child in ARTIFACT_DIR.iterdir():
+        try:
+            if child.is_dir() and child.name.isdigit() and int(child.name) in keep:
+                continue
+            if child.is_file():
+                total += child.stat().st_size
+            elif child.is_dir():
+                total += _dir_bytes(child)
+        except OSError:
+            pass
+    return total
+
+
+def pinned_bytes() -> int:
+    return sum(_dir_bytes(ARTIFACT_DIR / str(eid)) for eid in pinned_ids())
+
+
+def set_pinned(episode_id: int, pinned: bool = True) -> bool:
+    """Mark/unmark a favourite. Returns False when the episode does not exist."""
+    with connect() as conn:
+        row = conn.execute("SELECT 1 FROM episodes WHERE id=?", (int(episode_id),)).fetchone()
+        if row is None:
+            return False
+        conn.execute(
+            "UPDATE episodes SET pinned=?, pinned_at=? WHERE id=?",
+            (1 if pinned else 0, utcnow() if pinned else None, int(episode_id)),
+        )
+        conn.commit()
+        return True
+
+
+def pinned_episodes() -> list[dict[str, Any]]:
+    """Every favourite, newest pin first, with its on-disk size."""
+    with connect() as conn:
+        rows = [
+            dict(row)
+            for row in conn.execute(
+                "SELECT * FROM episodes WHERE pinned=1"
+                " ORDER BY COALESCE(pinned_at, '') DESC, first_seen DESC"
+            )
+        ]
+    for row in rows:
+        directory = ARTIFACT_DIR / str(row["id"])
+        if directory.exists():
+            row["bytes"] = _dir_bytes(directory)
+            row["files"] = sum(len(files) for _root, _dirs, files in os.walk(directory))
+        else:
+            row["bytes"] = 0
+            row["files"] = 0
+    return rows
+
+
+def enforce_cap(cap_bytes: int = CAP_BYTES) -> dict[str, int]:
+    """Evict artifacts oldest-first until the *unpinned* tree is under the cap.
+
+    Episode rows survive and pinned (favourite) episodes are never touched. Raw IQ
+    goes first (it is the biggest and least useful once features and the spectrogram
+    exist), then whole artifact directories oldest-first. Pinned bytes are excluded
+    from ``bytes`` so a keeper never speeds up eviction of somebody else's recording.
+    """
+    keep = pinned_ids()
     used = artifact_bytes()
+    pinned_total = sum(_dir_bytes(ARTIFACT_DIR / str(eid)) for eid in keep)
     removed = 0
     freed = 0
+    skipped = 0
+    report = {
+        "bytes": used, "removed": 0, "freed": 0, "under_cap": 1,
+        "pinned_episodes": len(keep), "pinned_bytes": pinned_total, "skipped_pinned": 0,
+    }
     if used <= cap_bytes:
-        return {"bytes": used, "removed": 0, "freed": 0, "under_cap": 1}
+        return report
 
     # 1) drop IQ files first, oldest episode first
     with connect() as conn:
         rows = conn.execute(
-            "SELECT a.id, a.path, a.bytes FROM artifacts a JOIN episodes e ON e.id = a.episode_id"
+            "SELECT a.id, a.path, a.bytes, a.episode_id FROM artifacts a"
+            " JOIN episodes e ON e.id = a.episode_id"
             " WHERE a.purged=0 AND a.kind='iq' ORDER BY e.first_seen ASC"
         ).fetchall()
         for row in rows:
             if used <= cap_bytes:
                 break
+            if int(row["episode_id"]) in keep:
+                skipped += 1
+                continue
             try:
                 Path(row["path"]).unlink(missing_ok=True)
             except OSError:
@@ -489,7 +574,7 @@ def enforce_cap(cap_bytes: int = CAP_BYTES) -> dict[str, int]:
             removed += 1
         conn.commit()
 
-    # 2) then whole episode directories, oldest first
+    # 2) then whole episode directories, oldest first, never a favourite
     if used > cap_bytes:
         with connect() as conn:
             episodes = conn.execute(
@@ -498,16 +583,14 @@ def enforce_cap(cap_bytes: int = CAP_BYTES) -> dict[str, int]:
             for ep in episodes:
                 if used <= cap_bytes:
                     break
-                directory = ARTIFACT_DIR / str(ep["id"])
+                episode_id = int(ep["id"])
+                if episode_id in keep:
+                    skipped += 1
+                    continue
+                directory = ARTIFACT_DIR / str(episode_id)
                 if not directory.exists():
                     continue
-                size = 0
-                for root, _dirs, files in os.walk(directory):
-                    for name in files:
-                        try:
-                            size += os.path.getsize(os.path.join(root, name))
-                        except OSError:
-                            pass
+                size = _dir_bytes(directory)
                 for root, dirs, files in os.walk(directory, topdown=False):
                     for name in files:
                         try:
@@ -523,13 +606,17 @@ def enforce_cap(cap_bytes: int = CAP_BYTES) -> dict[str, int]:
                     os.rmdir(directory)
                 except OSError:
                     pass
-                conn.execute("UPDATE artifacts SET purged=1 WHERE episode_id=?", (ep["id"],))
+                conn.execute("UPDATE artifacts SET purged=1 WHERE episode_id=?", (episode_id,))
                 used -= size
                 freed += size
                 removed += 1
             conn.commit()
 
-    return {"bytes": max(0, used), "removed": removed, "freed": freed, "under_cap": int(used <= cap_bytes)}
+    report.update({
+        "bytes": max(0, used), "removed": removed, "freed": freed,
+        "under_cap": int(used <= cap_bytes), "skipped_pinned": skipped,
+    })
+    return report
 
 
 # --------------------------------------------------------------------------- #
@@ -565,6 +652,7 @@ def query_episodes(
     seen_before: str | None = None,
     min_snr: float | None = None,
     decoded_only: bool = False,
+    pinned_only: bool = False,
     exclude_source: str | None = None,
     search: str | None = None,
     sort: str = "time",
@@ -612,6 +700,8 @@ def query_episodes(
         params.append(float(min_snr))
     if decoded_only:
         where.append("decode_status = 'decoded'")
+    if pinned_only:
+        where.append("pinned = 1")
     if search:
         where.append("(COALESCE(likely,'') LIKE ? OR COALESCE(band,'') LIKE ? OR COALESCE(decoded_summary,'') LIKE ?)")
         params.extend([f"%{search}%"] * 3)
@@ -703,6 +793,15 @@ def get_episode(episode_id: int) -> dict[str, Any] | None:
             dict(a)
             for a in conn.execute(
                 "SELECT * FROM labels WHERE episode_id=? ORDER BY created_at DESC", (int(episode_id),)
+            ).fetchall()
+        ]
+        # Artifacts the cap already evicted. The detail page uses this to say "audio was
+        # purged" instead of claiming the signal was never captured at all.
+        episode["purged"] = [
+            dict(a)
+            for a in conn.execute(
+                "SELECT kind, bytes, created_at FROM artifacts WHERE episode_id=? AND purged=1"
+                " ORDER BY kind", (int(episode_id),)
             ).fetchall()
         ]
         episode["attempts"] = [
