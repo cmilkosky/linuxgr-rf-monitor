@@ -57,7 +57,7 @@ def clip(seconds: float = 1.0) -> np.ndarray:
 def run_record(scanner, freq_hz: int = 154_430_000) -> int:
     entry = {"label": "test channel", "decoder": "airband", "bandwidth_hz": 12_500,
              "freq_hz": freq_hz, "mode": "nfm"}
-    level = {"snr_db": 12.0, "floor_db": -80.0, "peak_db": 12.0}
+    level = {"snr_db": 12.0, "floor_db": -80.0, "peak_db": 12.0, "channel_db": -68.0}
     return scanner.record(entry, freq_hz, level, clip(), "nfm", None,
                           {"text": "unit test transmission"}, [], None, 0)
 
