@@ -59,7 +59,8 @@ def run_record(scanner, freq_hz: int = 154_430_000) -> int:
              "freq_hz": freq_hz, "mode": "nfm"}
     level = {"snr_db": 12.0, "floor_db": -80.0, "peak_db": 12.0, "channel_db": -68.0}
     return scanner.record(entry, freq_hz, level, clip(), "nfm", None,
-                          {"text": "unit test transmission"}, [], None, 0)
+                          {"text": "unit test transmission",
+           "speech": [{"language_probability": 0.97}]}, [], None, 0)
 
 
 # ---- mode 1: MP3 only (the default) -----------------------------------------
