@@ -420,6 +420,27 @@ predates the outdoor antenna move, so it is not a clean insertion-loss baseline.
 Taking a `dcblock-on` snapshot now gives an absolute record; a true insertion-loss
 number needs one `--no-dc-block` run with the block physically jumpered out.
 
+Measured snapshot, `ab/dcblock-on.json`, 2026-11-18 14:18 EST (19:18:52 UTC;
+LNA 32 / VGA 24, 2 MS/s, 5 s per reference), compared against `ab/both.json`
+from 2026-10-30:
+
+| Reference | power 10-30 | power 11-18 | Δ dB | peak/floor 10-30 | peak/floor 11-18 |
+|---|---|---|---|---|---|
+| FM 98.0 MHz | −14.9 dBFS | −23.9 dBFS | +9.0 | 10.0 dB | 27.5 dB |
+| airband 121.5 | −7.3 | −14.4 | +7.1 | 8.7 | 19.1 |
+| VHF marine 156.8 | −11.0 | −17.6 | +6.6 | 12.8 | 31.8 |
+| UHF 433.92 | −22.0 | −24.7 | +2.7 | 22.8 | 32.6 |
+| L-band 1240 | −36.0 | −25.9 | −10.2 | 30.4 | 36.4 |
+
+Read this as a before/after of the whole chain state, not an insertion loss: the two
+snapshots straddle the Nov 8 outdoor antenna move (which measured 20–620 MHz down
+5–13 dB), so the absolute-power drop is expected. What improved is peak-over-floor at
+every reference — consistent with a cleaner front end, but the DC block alone cannot
+account for it. The open question raised by the numbers is the FM line: 98 MHz reads
+27.5 dB peak-over-floor, against 10.0 dB in October, which is a lot for a >60 dB
+bandstop and should be checked by confirming the FM trap is still inline after the
+DC-block re-wiring.
+
 **Signal chain, in order:**
 
 ```
