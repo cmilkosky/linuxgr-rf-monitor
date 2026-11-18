@@ -412,6 +412,14 @@ into the HackRF's 3.3 V bias-tee rail and damaging it. The HackRF's bias tee mus
 stay OFF, and a DC block (Nooelec sells one, ~$10) goes between the LaNA output
 and the multicoupler.
 
+**Status 2026-11-18:** Chris installed the DC block inline between the LaNA output
+and the MCA204M input. Before that the chain ran without it, outside the
+multicoupler's RF spec. `rf_chain_ab.py --dc-block` now records the block's presence
+in each snapshot; the only snapshot taken without it (`ab/both.json`, 2026-10-30) also
+predates the outdoor antenna move, so it is not a clean insertion-loss baseline.
+Taking a `dcblock-on` snapshot now gives an absolute record; a true insertion-loss
+number needs one `--no-dc-block` run with the block physically jumpered out.
+
 **Signal chain, in order:**
 
 ```

@@ -1,4 +1,4 @@
-"""Chain A/B: measure the Flamingo+ / LaNA effect on the same four references.
+"""Chain A/B: measure the Flamingo+ / LaNA / DC-block effect on the same references.
 
 Run once with the chain connected and once with it bypassed; each run records an
 absolute, gain-independent snapshot so the two can be differenced honestly.
@@ -7,6 +7,10 @@ Absolute power matters here: read_iq() hands back IQ normalised to full scale, s
 mean(|x|^2) is a true dBFS number. A 20 dB LNA ahead of the receiver must lift that
 floor by roughly its gain - if it does not, the amplifier is not in circuit or is
 not powered, whatever the SNR numbers elsewhere suggest.
+
+Record whether the DC block is inline with --dc-block (or --no-dc-block): a DC block
+sits between the LaNA output and the multicoupler input, so it is part of the chain
+being measured and its insertion loss belongs in the same delta as the LNA gain.
 
     python3 rf_chain_ab.py --label both      # chain connected
     python3 rf_chain_ab.py --label bypass    # Flamingo+ and LaNA jumpered out
@@ -71,6 +75,9 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--label")
     ap.add_argument("--compare", nargs=2)
+    ap.add_argument("--dc-block", dest="dc_block", action="store_true", default=None,
+                    help="DC block is inline between the LaNA output and the multicoupler")
+    ap.add_argument("--no-dc-block", dest="dc_block", action="store_false")
     args = ap.parse_args()
     OUT_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -81,6 +88,7 @@ def main() -> int:
             print("missing %s" % (pa if not pa.exists() else pb))
             return 1
         da, db = json.loads(pa.read_text()), json.loads(pb.read_text())
+        print("dc_block_inline: A=%s B=%s" % (da.get("dc_block_inline"), db.get("dc_block_inline")))
         print("%-16s %-12s %-12s %-10s %-12s %-12s" % ("reference", "power_A", "power_B", "delta_dB",
                                                        "snr_A", "snr_B"))
         for r in REFS:
@@ -107,6 +115,7 @@ def main() -> int:
     out = OUT_DIR / f"{label}.json"
     out.write_text(json.dumps({"label": label, "when_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                                "lna_gain_db": LNA_GAIN, "vga_gain_db": VGA_GAIN,
+                               "dc_block_inline": args.dc_block,
                                "rate_hz": RATE, "seconds": SECONDS, "results": results}, indent=2))
     print("saved", out)
     return 0
