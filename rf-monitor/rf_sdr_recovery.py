@@ -223,6 +223,14 @@ def power_cycle_ports(ports: list[str]) -> list[str]:
         except ValueError:
             steps.append(f"power-cycle {loc}: bad location")
             continue
+        # Only cycle a port that actually has a device attached. Cycling an empty
+        # port cannot revive anything and would burn the attempt budget in a loop
+        # when the hardware is physically gone.
+        rc, status = run(["uhubctl", "-l", bus], timeout=20)
+        line = next((l for l in status.splitlines() if l.strip().startswith(f"Port {port}:")), "")
+        if "connect" not in line:
+            steps.append(f"power-cycle {loc} skipped (no device attached)")
+            continue
         rc, out = run(["uhubctl", "-l", bus, "-p", port, "-a", "cycle", "-d", "2"], timeout=40)
         steps.append(f"power-cycle {loc} rc={rc} {out.splitlines()[-1] if out else ''}".strip())
         time.sleep(3)

@@ -96,7 +96,8 @@ wrong dongle, re-check the serial map first — never reorder by `rtl_test` inde
 
 ## Recovery ladder now implemented (matches this plan)
 1. Presence check by USB serial every 2 min (`rf-sdr-recovery.timer`).
-2. `uhubctl` per-port power cycle on `SDR_POWER_CYCLE_PORTS` (Renesas ports only).
+2. `uhubctl` per-port power cycle on `SDR_POWER_CYCLE_PORTS` (Renesas ports only;
+   skipped when nothing is attached, so a dead hub cannot burn the attempt budget).
 3. PCIe root-port secondary bus reset + rescan + `drivers_probe` when the subtree is dead.
 4. Restart the affected lane units.
 5. **Controlled reboot** when a dongle is non-responding or the subtree is dead and
