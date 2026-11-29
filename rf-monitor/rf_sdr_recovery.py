@@ -40,7 +40,19 @@ HASS_TOKEN = os.environ.get("HASS_TOKEN", "")
 STATE_TOPIC = os.environ.get("SDR_RECOVERY_TOPIC", "linuxgr/sdr_recovery/state")
 
 MAX_ATTEMPTS_PER_HOUR = int(os.environ.get("SDR_RECOVERY_MAX_PER_HOUR", "3"))
+# Controlled reboot policy (owner-approved 2026-11-28): reboot only when the PCIe
+# subtree is dead AND the software ladder has already failed REBOOT_AFTER times
+# inside the window. Never reboots for a radio that is simply absent (hub/cable),
+# because a reboot cannot re-plug hardware and would loop forever.
+AUTO_REBOOT = os.environ.get("SDR_RECOVERY_AUTO_REBOOT", "1") == "1"
+REBOOT_AFTER = int(os.environ.get("SDR_RECOVERY_REBOOT_AFTER", "2"))
+REBOOT_WINDOW_MIN = int(os.environ.get("SDR_RECOVERY_REBOOT_WINDOW_MIN", "60"))
+REBOOT_COOLDOWN_MIN = int(os.environ.get("SDR_RECOVERY_REBOOT_COOLDOWN_MIN", "360"))
 PCI_ROOT_PORT = "0000:00:1b.0"
+# Ports whose per-port power switching can be cycled in software (uhubctl ppps).
+# Default = the ports the RTL hub used to sit on. After the 2026-11-29 recabling
+# these become the card ports the RTLs hang off directly.
+POWER_CYCLE_PORTS = [p.strip() for p in os.environ.get("SDR_POWER_CYCLE_PORTS", "7-1").split(",") if p.strip()]
 USB_CONTROLLERS = ["0000:05:00.0", "0000:06:00.0", "0000:07:00.0", "0000:08:00.0"]
 PCI_DRIVER = "/sys/bus/pci/drivers/xhci_hcd"
 USB_SYS = Path("/sys/bus/usb/devices")
@@ -158,6 +170,14 @@ def save_state(state: dict[str, Any]) -> None:
     STATE_PATH.write_text(json.dumps(state, indent=2))
 
 
+def _within(ts: str, now: datetime, minutes: int) -> bool:
+    try:
+        when = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    return when >= now - timedelta(minutes=minutes)
+
+
 def attempts_last_hour(state: dict[str, Any]) -> int:
     cutoff = datetime.now(timezone.utc) - timedelta(hours=1)
     kept = []
@@ -189,6 +209,23 @@ def pcie_ladder() -> list[str]:
         rc, out = run(["bash", "-c", f"echo {dev} > /sys/bus/pci/drivers_probe"])
         steps.append(f"probe {dev} rc={rc} {out}".strip())
     time.sleep(4)
+    return steps
+
+
+def power_cycle_ports(ports: list[str]) -> list[str]:
+    """Cycle power on hub ports that expose per-port power switching (uhubctl).
+    This is the only lever that can revive a wedged dongle without a reboot or
+    hands. Locations are 'bus-port' (e.g. 7-1)."""
+    steps: list[str] = []
+    for loc in ports:
+        try:
+            bus, port = loc.split("-", 1)
+        except ValueError:
+            steps.append(f"power-cycle {loc}: bad location")
+            continue
+        rc, out = run(["uhubctl", "-l", bus, "-p", port, "-a", "cycle", "-d", "2"], timeout=40)
+        steps.append(f"power-cycle {loc} rc={rc} {out.splitlines()[-1] if out else ''}".strip())
+        time.sleep(3)
     return steps
 
 
@@ -302,6 +339,17 @@ def main() -> int:
         ctrl = pci_controller_state()
         dead = {dev: info for dev, info in ctrl.items() if info["dead"]}
 
+    # Power-cycle hub ports when controllers are healthy but radios are gone or
+    # wedged. uhubctl ppps is the only lever that revives a dongle without a
+    # reboot or hands (verified 2026-11-28 on the Renesas controllers).
+    if not dead and POWER_CYCLE_PORTS and n_attempts < MAX_ATTEMPTS_PER_HOUR:
+        action += power_cycle_ports(POWER_CYCLE_PORTS)
+        state.setdefault("attempts", []).append(now.isoformat())
+        radios = scan_radios()
+        missing = [r for r in radios if not r["present"]]
+        state["missing"] = [r["id"] for r in missing]
+        state["present"] = [r["id"] for r in radios if r["present"]]
+
     # Restart lanes whose radio is present but whose unit is down.
     restart: list[str] = []
     for radio in radios:
@@ -311,23 +359,50 @@ def main() -> int:
                     restart.append(unit)
     if restart:
         action += restart_units(sorted(set(restart)))
+    # "Wedged": enumerated and healthy on the bus, but its own lane cannot run.
+    wedged = [
+        r["id"] for r in radios
+        if r["present"] and r["services"] and not any(service_active(u) for u in r["services"])
+    ]
 
     state["action"] = "; ".join(action) if action else "nothing to remediate (controllers healthy, lanes active)"
     if not missing:
         state["status"] = "recovered"
         state["needs"] = None
+        state["attempts"] = []
         save_state(state)
         publish(state)
         log("recovered: all radios present after remediation")
         return 0
 
     state["status"] = "missing"
-    if dead:
-        state["needs"] = "reboot"
-    else:
-        state["needs"] = "physical"
+    state["needs"] = "reboot" if (dead or wedged) else "physical"
     if n_attempts >= MAX_ATTEMPTS_PER_HOUR:
         state["action"] = f"rate-limited ({n_attempts}/{MAX_ATTEMPTS_PER_HOUR} attempts this hour)"
+
+    # Controlled reboot (owner policy 2026-11-28): only while the fault is a
+    # non-responding dongle or a dead PCIe subtree, only after the software ladder
+    # has been tried REBOOT_AFTER times inside the window, and at most once per
+    # cooldown window. A radio that is simply absent (hub/cable) is never rebooted
+    # for: rebooting cannot re-plug hardware and would loop forever.
+    if AUTO_REBOOT and (dead or wedged):
+        recent = [ts for ts in state.get("attempts", []) if _within(ts, now, REBOOT_WINDOW_MIN)]
+        last_reboot = state.get("last_reboot")
+        cooled = not last_reboot or not _within(last_reboot, now, REBOOT_COOLDOWN_MIN)
+        if len(recent) >= REBOOT_AFTER and cooled:
+            state["last_reboot"] = now.isoformat()
+            state["status"] = "rebooting"
+            state["action"] = (
+                f"{state['action']}; CONTROLLED REBOOT after {len(recent)} failed software attempts"
+            )
+            save_state(state)
+            publish(state)
+            log(f"still broken after {len(recent)} software attempts -> controlled reboot")
+            run(["systemctl", "reboot", "--no-block"], timeout=15)
+            return 0
+        if not cooled:
+            state["action"] = f"{state['action']}; reboot suppressed (cooldown {REBOOT_COOLDOWN_MIN}m)"
+
     save_state(state)
     publish(state)
     log(f"still missing {state['missing']}; needs={state['needs']}; action={state['action']}")
