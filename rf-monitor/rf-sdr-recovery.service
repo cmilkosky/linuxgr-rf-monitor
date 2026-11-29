@@ -1,0 +1,15 @@
+[Unit]
+Description=Watch SDR dongle presence and auto-recover the LinuxGR RF stack
+Documentation=file:/home/cmilkosk/rf-monitor/rf_sdr_recovery.py
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+WorkingDirectory=/home/cmilkosk/rf-monitor
+Environment=HASS_ENV=/home/cmilkosk/.config/cowrie/ha.env
+Environment=RF_BASE=/home/cmilkosk/rf-monitor
+ExecStart=/usr/bin/python3 /home/cmilkosk/rf-monitor/rf_sdr_recovery.py
+TimeoutStartSec=180
+Nice=5

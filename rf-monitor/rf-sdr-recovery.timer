@@ -1,0 +1,11 @@
+[Unit]
+Description=Check SDR dongle presence every 2 minutes and remediate
+
+[Timer]
+OnBootSec=90
+OnUnitActiveSec=120
+AccuracySec=10
+Unit=rf-sdr-recovery.service
+
+[Install]
+WantedBy=timers.target
