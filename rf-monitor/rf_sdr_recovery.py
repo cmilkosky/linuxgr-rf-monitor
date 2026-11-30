@@ -512,6 +512,29 @@ def main() -> int:
             state["action"] = f"{state['action']}; reboot suppressed (cooldown {REBOOT_COOLDOWN_MIN}m)"
 
     save_state(state)
+
+    # Out-of-band power escalation (glkvm2 ATX, wired to linuxgr 2026-11-29).
+    # This script NEVER presses the power button: it records a pending request so
+    # the agent on linux4 can raise it for Chris's explicit approval. Only a
+    # non-responding dongle / wedged controller qualifies -- absent hardware
+    # (hub unplugged) is a hands problem, not a power problem.
+    if dead_present or wedged:
+        req = state.get("power_request") or {}
+        if req.get("status") != "pending":
+            state["power_request"] = {
+                "status": "pending",
+                "proposed_action": "off_hard",
+                "reason": (
+                    f"controllers_wedged={sorted(dead_present)} wedged_radios={wedged} "
+                    f"attempts_last_hour={n_attempts} last_reboot={state.get('last_reboot')}"
+                ),
+                "requested_at": now.isoformat(),
+                "executor": "linux4:/home/hermes/.hermes/scripts/comet_kvm.py power off_hard",
+                "approval": "required (Conduit confirm or explicit APPROVE)",
+            }
+    else:
+        state.pop("power_request", None)
+
     publish(state)
     log(f"still missing {state['missing']}; needs={state['needs']}; action={state['action']}")
     # Exit 0: a missing radio is a reported condition, not a unit failure.
