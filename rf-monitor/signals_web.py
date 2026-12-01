@@ -472,6 +472,16 @@ def render_table(
     return shell("RF Monitor · Signals table", body, active="signals")
 
 
+def _capture_stamp_local(stamp: str) -> str:
+    """'20261113T000502Z' (capture.json) -> '2026-11-13 19:05:02 EST'."""
+    try:
+        return (datetime.strptime(stamp, "%Y%m%dT%H%M%SZ")
+                .replace(tzinfo=timezone.utc).astimezone(LOCAL_TZ)
+                .strftime("%Y-%m-%d %H:%M:%S %Z"))
+    except Exception:
+        return stamp
+
+
 def render_detail(episode: dict[str, Any]) -> str:
     artifacts = {a["kind"]: a for a in episode.get("artifacts", [])}
     features = {}
@@ -519,9 +529,18 @@ def render_detail(episode: dict[str, Any]) -> str:
             f'<img class="spec" src="/signals/artifact/{int(episode["id"])}/spectrum.png" alt="spectrogram" /></div>'
         )
     audio_bits = []
+    capture_bundle: dict[str, Any] = {}
     for mode, label in (("audio-am", "AM"), ("audio-nfm", "NFM"), ("audio-wfm", "WFM")):
         if mode in artifacts:
-            name = Path(artifacts[mode]["path"]).name
+            path = Path(artifacts[mode]["path"])
+            name = path.name
+            # capture.json is written in the same call as the audio it names, so the
+            # transcript in it belongs to the clip this player is serving.
+            if not capture_bundle:
+                try:
+                    capture_bundle = json.loads((path.parent / "capture.json").read_text())
+                except (OSError, ValueError):
+                    capture_bundle = {}
             audio_bits.append(
                 f'<div><strong>{label}</strong> demodulated audio'
                 f'<audio controls preload="none" src="/signals/artifact/{int(episode["id"])}/{esc(name)}"></audio></div>'
@@ -530,6 +549,24 @@ def render_detail(episode: dict[str, Any]) -> str:
         media.append('<div class="panel"><h3>Audio sample</h3>' + "".join(audio_bits) +
                      '<div class="muted" style="font-size:12px">Static or noise instead of voice means the signal is '
                      'digital, encrypted, or not an audio modulation.</div></div>')
+        cap_stamp = (capture_bundle.get("transcript_capture_started_at")
+                     or (capture_bundle.get("capture") or {}).get("started_at") or "")
+        asr_meta = capture_bundle.get("asr") or {}
+        transcript = str(capture_bundle.get("transcript") or "").strip()
+        if transcript:
+            body_html = f'<pre class="text">{esc(transcript)}</pre>'
+        elif asr_meta.get("reason"):
+            body_html = (f'<div class="muted">no speech decoded in this capture '
+                         f'({esc(asr_meta["reason"])}) — the audio above is kept anyway.</div>')
+        else:
+            body_html = '<div class="muted">no transcript stored for this capture.</div>'
+        when = f"capture {esc(_capture_stamp_local(cap_stamp))}" if cap_stamp else "this capture"
+        lang_p = asr_meta.get("language_probability")
+        conf = (f" · language {esc(str(asr_meta.get('language') or '?'))}"
+                f" p={esc(str(lang_p))}") if lang_p is not None else ""
+        media.append(f'<div class="panel"><h3>Transcript</h3>'
+                     f'<div class="muted" style="font-size:12px">{when}{conf}</div>'
+                     f'{body_html}</div>')
     if "iq" in artifacts:
         name = Path(artifacts["iq"]["path"]).name
         media.append(f'<div class="panel"><h3>Raw IQ</h3><a class="btn" href="/signals/artifact/{int(episode["id"])}/{esc(name)}">'
@@ -540,10 +577,12 @@ def render_detail(episode: dict[str, Any]) -> str:
             purged_mb = sum(int(p.get("bytes") or 0) for p in purged) / 1e6
             media.append(
                 f'<div class="panel"><h3>Sample</h3><div class="empty">'
-                f'Audio was evicted by the {store.CAP_BYTES / 1e9:.2f} GB artifact cap — '
-                f'{len(purged)} files ({purged_mb:.1f} MB) were deleted, so this capture cannot be '
-                f'played back. The transcript below survived because it is a database row. '
-                f'Favorite a recording to keep it out of the cap.'
+                f'Audio was evicted — {len(purged)} files ({purged_mb:.1f} MB) were deleted, so '
+                f'this capture cannot be played back. Unfavorited audio is kept for '
+                f'{store.RETENTION_DAYS} days after its last activity (or until the '
+                f'{store.HARD_CAP_BYTES / 1e9:.1f} GB emergency ceiling is hit). The transcript '
+                f'below survived because it is a database row. Favorite a recording to keep it '
+                f'past the retention window.'
                 f'</div></div>'
             )
         else:
@@ -618,12 +657,12 @@ def render_detail(episode: dict[str, Any]) -> str:
     if episode.get("pinned"):
         pin_state = (f'<span class="pill pin">★ favorited</span> '
                      f'<span class="muted" style="font-size:12.5px">pinned '
-                     f'{esc(store.local_iso(episode.get("pinned_at") or ""))} · exempt from the artifact cap</span>')
+                     f'{esc(store.local_iso(episode.get("pinned_at") or ""))} · kept forever, exempt from retention</span>')
         pin_action = (f'<a class="btn" href="/signals/{episode_id}/pin?on=0&amp;back=/signals/{episode_id}">'
                       f'remove from favorites</a>')
     else:
-        pin_state = ('<span class="muted" style="font-size:12.5px">not favorited — this capture '
-                     'can still be evicted by the artifact cap</span>')
+        pin_state = (f'<span class="muted" style="font-size:12.5px">not favorited — audio is kept '
+                     f'{store.RETENTION_DAYS} days after last activity</span>')
         pin_action = (f'<a class="btn" href="/signals/{episode_id}/pin?on=1&amp;back=/signals/{episode_id}">'
                       f'★ favorite this recording</a>')
     bundle_html = (f'<a class="btn" href="/signals/{episode_id}/bundle">download bundle (.tar.gz)</a>'
@@ -633,7 +672,7 @@ def render_detail(episode: dict[str, Any]) -> str:
 <div class="panel"><h3>Favorite</h3>
   <div style="margin-bottom:6px">{pin_state}</div>
   <div class="labelRow">{pin_action} {bundle_html}</div>
-  <div class="muted" style="font-size:12.5px">Favorites are never evicted by the artifact cap and their bytes are not counted against it. Download the bundle to move a keeper off this host before doing anything else with the box.</div>
+  <div class="muted" style="font-size:12.5px">Favorites are never evicted by the {store.RETENTION_DAYS}-day retention window or the emergency ceiling, and their bytes are not counted against it. Download the bundle to move a keeper off this host.</div>
 </div>"""
 
     promote_panel = f"""
@@ -822,7 +861,7 @@ def favorites_page() -> str:
 <div class="blockHead"><h2>FAVORITES</h2><div class="meta">{len(rows)} pinned · {files} files · {total / 1e6:.1f} MB</div></div>
 <div class="panel"><h3>Kept recordings</h3>{table}
   <div class="labelRow">{download_all}</div>
-  <div class="muted" style="font-size:12.5px">Pinned episodes are exempt from the {store.CAP_BYTES / 1e9:.2f} GB artifact cap and their bytes are not counted against it, so a favorite never pushes another recording out. They still occupy disk — download the bundle and move it if you want the recording off this host.</div>
+  <div class="muted" style="font-size:12.5px">Pinned episodes are exempt from the {store.RETENTION_DAYS}-day retention window and the {store.HARD_CAP_BYTES / 1e9:.1f} GB emergency ceiling, and their bytes are not counted against either, so a favorite never pushes another recording out. They still occupy disk — download the bundle and move it if you want the recording off this host.</div>
 </div>"""
     return shell("RF Monitor · favorites", body, active="favorites")
 

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable
@@ -26,7 +27,16 @@ LOCAL_TZ = ZoneInfo("America/New_York")
 SIGNALS_DIR = Path(os.environ.get("RF_SIGNALS_DIR", "/home/cmilkosk/rf-monitor/signals"))
 DB_PATH = Path(os.environ.get("RF_SIGNALS_DB", str(SIGNALS_DIR / "signals.db")))
 ARTIFACT_DIR = Path(os.environ.get("RF_ARTIFACT_DIR", str(SIGNALS_DIR / "artifacts")))
-CAP_BYTES = int(os.environ.get("RF_ARTIFACT_CAP_BYTES", str(1024 ** 3)))
+# Retention policy (2026-11-30): keep everything unpinned that was *active* inside
+# the retention window, never evict while a capture is being written, and use a byte
+# ceiling only as an emergency backstop.
+RETENTION_DAYS = int(os.environ.get("RF_ARTIFACT_RETENTION_DAYS", "30"))
+HARD_CAP_BYTES = int(os.environ.get(
+    "RF_ARTIFACT_HARD_CAP_BYTES", os.environ.get("RF_ARTIFACT_CAP_BYTES", str(12 * 1024 ** 3))))
+# A capture part (*.iq) younger than this is still being written by a lane.
+IN_FLIGHT_S = float(os.environ.get("RF_ARTIFACT_INFLIGHT_S", "180"))
+# Legacy name kept so old callers/env files still work; this is now the ceiling.
+CAP_BYTES = HARD_CAP_BYTES
 
 DECODE_TYPES = ("voice", "music", "ism", "aircraft", "aprs", "pager", "satellite")
 
@@ -366,6 +376,24 @@ def mark_decoded(episode_id: int, decode_type: str, summary: str, capture_id: st
         conn.commit()
 
 
+def mark_capture_decode(episode_id: int, decode_type: str | None, summary: str,
+                        capture_id: str | None = None) -> None:
+    """Record what the newest capture decoded, including "nothing decoded".
+
+    mark_decoded() only runs when text or hits exist, so a silent capture left the
+    previous capture's transcript on the episode while the audio files were replaced -
+    the page then showed a transcript that did not match what the player was playing.
+    """
+    status = "decoded" if decode_type else "none"
+    with connect() as conn:
+        conn.execute(
+            "UPDATE episodes SET decode_type=?, decode_status=?, decoded_summary=?,"
+            " capture_id=COALESCE(?, capture_id) WHERE id=?",
+            (decode_type, status, summary, capture_id, int(episode_id)),
+        )
+        conn.commit()
+
+
 def set_decode_status(episode_id: int, status: str, detail: str | None = None) -> None:
     with connect() as conn:
         conn.execute(
@@ -449,15 +477,78 @@ def add_artifact(episode_id: int, kind: str, path: Path | str, size: int | None 
         conn.commit()
 
 
-def _dir_bytes(directory: Path) -> int:
+def _is_inflight(path: Path) -> bool:
+    """True for a capture part the lane is still writing (or just finished writing).
+
+    The capture lane streams 90 s dwells as capture.part*.iq at ~120 MB per part and
+    deletes them itself minutes later. Counting them made the tree swing from ~150 MB
+    to ~1 GB every few minutes, so the old byte cap fired on that phantom spike and
+    deleted whole episode directories - including the audio of voice captures.
+    """
+    if not path.name.endswith(".iq"):
+        return False
+    try:
+        return (time.time() - path.stat().st_mtime) < IN_FLIGHT_S
+    except OSError:
+        return False
+
+
+def inflight_bytes() -> int:
+    """Bytes of capture parts still in flight (excluded from the working set)."""
+    total = 0
+    if not ARTIFACT_DIR.exists():
+        return 0
+    for root, _dirs, files in os.walk(ARTIFACT_DIR):
+        for name in files:
+            path = Path(root) / name
+            if _is_inflight(path):
+                try:
+                    total += path.stat().st_size
+                except OSError:
+                    pass
+    return total
+
+
+def _dir_bytes(directory: Path, skip_inflight: bool = False) -> int:
     total = 0
     for root, _dirs, files in os.walk(directory):
         for name in files:
+            path = Path(root) / name
+            if skip_inflight and _is_inflight(path):
+                continue
             try:
                 total += os.path.getsize(os.path.join(root, name))
             except OSError:
                 pass
     return total
+
+
+def _evict_episode(conn: sqlite3.Connection, episode_id: int) -> int | None:
+    """Delete one episode directory on disk and mark its artifact rows purged.
+
+    Returns the bytes freed, or None when there was nothing on disk.
+    """
+    directory = ARTIFACT_DIR / str(episode_id)
+    if not directory.exists():
+        return None
+    size = _dir_bytes(directory)
+    for root, dirs, files in os.walk(directory, topdown=False):
+        for name in files:
+            try:
+                os.unlink(os.path.join(root, name))
+            except OSError:
+                pass
+        for name in dirs:
+            try:
+                os.rmdir(os.path.join(root, name))
+            except OSError:
+                pass
+    try:
+        os.rmdir(directory)
+    except OSError:
+        pass
+    conn.execute("UPDATE artifacts SET purged=1 WHERE episode_id=?", (episode_id,))
+    return size
 
 
 def pinned_ids() -> set[int]:
@@ -483,9 +574,11 @@ def artifact_bytes() -> int:
             if child.is_dir() and child.name.isdigit() and int(child.name) in keep:
                 continue
             if child.is_file():
+                if _is_inflight(child):
+                    continue
                 total += child.stat().st_size
             elif child.is_dir():
-                total += _dir_bytes(child)
+                total += _dir_bytes(child, skip_inflight=True)
         except OSError:
             pass
     return total
@@ -530,93 +623,112 @@ def pinned_episodes() -> list[dict[str, Any]]:
     return rows
 
 
-def enforce_cap(cap_bytes: int = CAP_BYTES) -> dict[str, int]:
-    """Evict artifacts oldest-first until the *unpinned* tree is under the cap.
+def enforce_cap(cap_bytes: int | None = None) -> dict[str, int]:
+    """Keep the retention window; never evict while a capture is in flight.
 
-    Episode rows survive and pinned (favourite) episodes are never touched. Raw IQ
-    goes first (it is the biggest and least useful once features and the spectrogram
-    exist), then whole artifact directories oldest-first. Pinned bytes are excluded
-    from ``bytes`` so a keeper never speeds up eviction of somebody else's recording.
+    Policy:
+      * in-flight capture parts (*.iq younger than IN_FLIGHT_S) are never counted, so a
+        transient dwell can no longer look like a full tree; the emergency ceiling
+        also waits until the lane finishes, while age-based retention always runs;
+      * an unpinned episode whose last activity is older than RETENTION_DAYS is
+        evicted oldest-first - this is the day-to-day eviction;
+      * HARD_CAP_BYTES is an emergency ceiling only: if the settled unpinned tree is
+        still over it after the retention pass, the oldest survivors go regardless
+        of age.
+    Pinned (favourite) episodes are never touched and never counted. Episode rows and
+    transcript/decode rows always survive, so a purged episode still explains itself.
     """
+    ceiling = int(cap_bytes if cap_bytes is not None else HARD_CAP_BYTES)
     keep = pinned_ids()
-    used = artifact_bytes()
+    in_flight = inflight_bytes()
     pinned_total = sum(_dir_bytes(ARTIFACT_DIR / str(eid)) for eid in keep)
+    used = artifact_bytes()
     removed = 0
     freed = 0
     skipped = 0
+    over_retention = 0
+    over_ceiling = 0
     report = {
-        "bytes": used, "removed": 0, "freed": 0, "under_cap": 1,
+        "bytes": used, "removed": 0, "freed": 0, "under_cap": int(used <= ceiling),
         "pinned_episodes": len(keep), "pinned_bytes": pinned_total, "skipped_pinned": 0,
+        "retention_days": RETENTION_DAYS, "retention_cutoff": "", "hard_cap_bytes": ceiling,
+        "in_flight_bytes": in_flight, "skipped_inflight": int(in_flight > 0),
+        "over_retention": 0, "over_hard_cap": 0,
     }
-    if used <= cap_bytes:
-        return report
-
-    # 1) drop IQ files first, oldest episode first
     with connect() as conn:
-        rows = conn.execute(
-            "SELECT a.id, a.path, a.bytes, a.episode_id FROM artifacts a"
-            " JOIN episodes e ON e.id = a.episode_id"
-            " WHERE a.purged=0 AND a.kind='iq' ORDER BY e.first_seen ASC"
+        cutoff = conn.execute("SELECT datetime('now', ?)",
+                              (f"-{RETENTION_DAYS} days",)).fetchone()[0]
+        report["retention_cutoff"] = cutoff
+        stale = conn.execute(
+            "SELECT id FROM episodes WHERE pinned=0"
+            " AND COALESCE(last_seen, first_seen) < ?"
+            " ORDER BY COALESCE(last_seen, first_seen) ASC",
+            (cutoff,),
         ).fetchall()
-        for row in rows:
-            if used <= cap_bytes:
-                break
-            if int(row["episode_id"]) in keep:
+        for row in stale:
+            episode_id = int(row["id"])
+            if episode_id in keep:
                 skipped += 1
                 continue
-            try:
-                Path(row["path"]).unlink(missing_ok=True)
-            except OSError:
-                pass
-            conn.execute("UPDATE artifacts SET purged=1 WHERE id=?", (row["id"],))
-            used -= int(row["bytes"])
-            freed += int(row["bytes"])
+            size = _evict_episode(conn, episode_id)
+            if size is None:
+                continue
+            used -= size
+            freed += size
             removed += 1
+            over_retention += 1
         conn.commit()
 
-    # 2) then whole episode directories, oldest first, never a favourite
-    if used > cap_bytes:
+    # The ceiling is the only thing a transient dwell can trip, so it waits for the
+    # lane to finish; age-based retention is driven by settled bytes and always runs.
+    if used > ceiling and not in_flight:
         with connect() as conn:
-            episodes = conn.execute(
-                "SELECT id FROM episodes ORDER BY first_seen ASC"
+            oldest = conn.execute(
+                "SELECT id FROM episodes WHERE pinned=0"
+                " ORDER BY COALESCE(last_seen, first_seen) ASC"
             ).fetchall()
-            for ep in episodes:
-                if used <= cap_bytes:
+            for row in oldest:
+                if used <= ceiling:
                     break
-                episode_id = int(ep["id"])
+                episode_id = int(row["id"])
                 if episode_id in keep:
                     skipped += 1
                     continue
-                directory = ARTIFACT_DIR / str(episode_id)
-                if not directory.exists():
+                size = _evict_episode(conn, episode_id)
+                if size is None:
                     continue
-                size = _dir_bytes(directory)
-                for root, dirs, files in os.walk(directory, topdown=False):
-                    for name in files:
-                        try:
-                            os.unlink(os.path.join(root, name))
-                        except OSError:
-                            pass
-                    for name in dirs:
-                        try:
-                            os.rmdir(os.path.join(root, name))
-                        except OSError:
-                            pass
-                try:
-                    os.rmdir(directory)
-                except OSError:
-                    pass
-                conn.execute("UPDATE artifacts SET purged=1 WHERE episode_id=?", (episode_id,))
                 used -= size
                 freed += size
                 removed += 1
+                over_ceiling += 1
             conn.commit()
 
     report.update({
         "bytes": max(0, used), "removed": removed, "freed": freed,
-        "under_cap": int(used <= cap_bytes), "skipped_pinned": skipped,
+        "under_cap": int(used <= ceiling), "skipped_pinned": skipped,
+        "over_retention": over_retention, "over_hard_cap": over_ceiling,
     })
     return report
+
+
+def retention_plan() -> dict[str, Any]:
+    """What enforce_cap would delete right now - computed, nothing deleted."""
+    keep = pinned_ids()
+    with connect() as conn:
+        cutoff = conn.execute("SELECT datetime('now', ?)",
+                              (f"-{RETENTION_DAYS} days",)).fetchone()[0]
+        stale = [int(r["id"]) for r in conn.execute(
+            "SELECT id FROM episodes WHERE pinned=0"
+            " AND COALESCE(last_seen, first_seen) < ?"
+            " ORDER BY COALESCE(last_seen, first_seen) ASC", (cutoff,))]
+    stale_dirs = [eid for eid in stale if (ARTIFACT_DIR / str(eid)).exists()]
+    return {
+        "retention_days": RETENTION_DAYS, "retention_cutoff": cutoff,
+        "stale_episodes": len(stale), "stale_with_files": len(stale_dirs),
+        "stale_bytes": sum(_dir_bytes(ARTIFACT_DIR / str(eid)) for eid in stale_dirs),
+        "in_flight_bytes": inflight_bytes(), "bytes": artifact_bytes(),
+        "hard_cap_bytes": HARD_CAP_BYTES, "pinned_episodes": len(keep),
+    }
 
 
 # --------------------------------------------------------------------------- #
