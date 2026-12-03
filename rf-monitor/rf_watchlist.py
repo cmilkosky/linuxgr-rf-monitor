@@ -11,13 +11,17 @@ watching is a manual edit somewhere. So this module is deliberately small: it
 stores intent, decides which radio can serve it, and says plainly when nothing
 can.
 
-Radio model (LinuxGR, 2026-10):
+Radio model (LinuxGR, 2026-12). Duty is what a radio can be asked to do; serial
+is the USB identity, so a replug that renumbers libusb indices cannot silently
+move a role to a different dongle.
 
-    hackrf-sweep      always scanning, never parked (its 10 ms/bin blind time is
-                      why it is a scout and not a listener)
-    hackrf-portapack  capture / wideband work
-    rtl-3             parked on ADS-B 1090
-    rtl-2             parked slot, currently free
+    hackrf-sweep      ...a6c3   rf_sweep collector, never parked (10 ms/bin blind
+                                time is why it is a scout and not a listener)
+    hackrf-portapack  ...22a7   capture lane + wideband lane (PortaPack HackRF mode)
+    rtl-0             RTL0      ADS-B 1090 (readsb) - dedicated, never a parked slot
+    rtl-2             RTL2      parked slot: the watchlist wideband scanner
+    rtl-3             RTL3      LAN share :1234; rf-acars borrows it while idle
+    rtl-4             95040746  LAN FM/aux share :1235
 
 A parked entry needs a radio with duty='parked'. When none is free the entry is
 still recorded - intent is worth keeping - but `radio` stays NULL and the row
@@ -59,11 +63,21 @@ CREATE TABLE IF NOT EXISTS watchlist (
 """
 
 # Duty is what a radio can actually be asked to do, not what it is called.
+# serial is the dongle's USB identity: name/kind/duty are bookkeeping, serial is
+# what the lanes pin so an index reshuffle cannot move a role onto the wrong radio.
 RADIOS: tuple[dict[str, Any], ...] = (
-    {"name": "hackrf-sweep", "kind": "hackrf", "duty": "scan", "bandwidth_hz": 16_000_000},
-    {"name": "hackrf-portapack", "kind": "hackrf", "duty": "capture", "bandwidth_hz": 16_000_000},
-    {"name": "rtl-3", "kind": "rtl", "duty": "parked", "bandwidth_hz": 2_000_000},
-    {"name": "rtl-2", "kind": "rtl", "duty": "parked", "bandwidth_hz": 2_000_000},
+    {"name": "hackrf-sweep", "kind": "hackrf", "duty": "scan", "bandwidth_hz": 16_000_000,
+     "serial": "...a6c3", "role": "rf_sweep collector (hackrf-influx)"},
+    {"name": "hackrf-portapack", "kind": "hackrf", "duty": "capture", "bandwidth_hz": 16_000_000,
+     "serial": "...22a7", "role": "capture lane + wideband lane (PortaPack in HackRF mode)"},
+    {"name": "rtl-0", "kind": "rtl", "duty": "adsb", "bandwidth_hz": 2_000_000,
+     "serial": "RTL0", "role": "readsb — ADS-B 1090 MHz, dedicated (never a parked slot)"},
+    {"name": "rtl-2", "kind": "rtl", "duty": "parked", "bandwidth_hz": 2_000_000,
+     "serial": "RTL2", "role": "watchlist wideband scanner"},
+    {"name": "rtl-3", "kind": "rtl", "duty": "share", "bandwidth_hz": 2_000_000,
+     "serial": "RTL3", "role": "rtl_tcp :1234 LAN share; ACARS lane borrows it while idle"},
+    {"name": "rtl-4", "kind": "rtl", "duty": "share", "bandwidth_hz": 2_000_000,
+     "serial": "95040746", "role": "rtl_tcp :1235 LAN FM/aux share"},
 )
 
 DECODER_BANDS: tuple[tuple[int, int, str, str], ...] = (
@@ -100,18 +114,26 @@ def _parked_radios() -> list[dict[str, Any]]:
 
 
 def radio_status() -> list[dict[str, Any]]:
-    """Every radio with whatever watchlist entry currently owns it."""
+    """Every radio with every watchlist entry that names it.
+
+    Several entries can name the same radio (the scanner serves all of them in
+    turn), so this collects a list per radio instead of letting the last row
+    overwrite the others - the old dict made the "assigned to" column show one
+    arbitrary entry out of five.
+    """
     ensure_schema()
-    by_radio: dict[str, dict[str, Any]] = {}
+    by_radio: dict[str, list[dict[str, Any]]] = {}
     with store.connect() as conn:
         for row in conn.execute(
             "SELECT radio, id, freq_hz, label, decoder FROM watchlist WHERE radio IS NOT NULL AND enabled=1"
+            " ORDER BY freq_hz"
         ):
-            by_radio[row["radio"]] = dict(row)
+            by_radio.setdefault(row["radio"], []).append(dict(row))
     status = []
     for radio in RADIOS:
-        assigned = by_radio.get(radio["name"])
-        status.append({**radio, "assigned": assigned, "free": assigned is None and radio["duty"] == "parked"})
+        assigned = by_radio.get(radio["name"], [])
+        status.append({**radio, "assigned": assigned, "assigned_count": len(assigned),
+                       "free": not assigned and radio["duty"] == "parked"})
     return status
 
 
@@ -225,8 +247,9 @@ def seed_defaults() -> None:
     with store.connect() as conn:
         exists = conn.execute("SELECT 1 FROM watchlist WHERE freq_hz=?", (1_090_000_000,)).fetchone()
     if not exists:
-        add_entry(1_090_000_000, label="ADS-B 1090 MHz", decoder="adsb", radio="rtl-3",
-                  origin="seeded: rf-adsb-lane", notes="served by rf-adsb-dump1090 + rf-adsb-lane")
+        add_entry(1_090_000_000, label="ADS-B 1090 MHz", decoder="adsb", radio="rtl-0",
+                  origin="seeded: rf-adsb-lane",
+                  notes="served by rf-adsb-readsb on the dedicated RTL0 dongle")
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -14,6 +14,7 @@ import io
 import json
 import math
 import os
+import re
 import shutil
 import tarfile
 import tempfile
@@ -482,6 +483,175 @@ def _capture_stamp_local(stamp: str) -> str:
         return stamp
 
 
+# --------------------------------------------------------------------------- #
+# recordings at one frequency (watchlist drill-down)
+# --------------------------------------------------------------------------- #
+# A recording's frequency is NOT episodes.freq_hz: the blob tracker rewrites that
+# column every sweep (one episode drifted 139 -> 140 -> 144 MHz), so matching a
+# watchlist entry on it would list recordings that were never captured there.
+# The truth is in the artifact itself, in this order:
+#   filename kHz   audio-am-144390kHz-20261202T120451Z.mp3, acars-130425khz-...
+#   demod_freq_hz  what the episode was tuned to at capture time
+#   capture_id     classic captures end in the Hz they ran at (...Z-144000000)
+# episodes.freq_hz is only a last resort and is labelled as such on the page.
+_KHZ_IN_NAME = re.compile(r"-(\d{3,7})kHz-", re.IGNORECASE)
+_STAMP_IN_NAME = re.compile(r"-(\d{8}T\d{6}Z)\.")
+_CAPTURE_HZ_SUFFIX = re.compile(r"-(\d{6,10})$")
+
+# 5 kHz is wider than a recording's tuning error and narrower than the 25 kHz
+# channel spacing in the airband, so 122.725 and 122.750 do not merge.
+REC_TOLERANCE_HZ = int(os.environ.get("RF_RECORDINGS_TOL_HZ", "5000"))
+REC_MODES = {"audio-am": "AM", "audio-nfm": "NFM", "audio-wfm": "WFM", "audio-12500": "ACARS 12.5 kHz"}
+
+
+def _is_adsb(row: dict[str, Any]) -> bool:
+    return row.get("source") == EXCLUDED_SOURCE or row.get("decode_type") == "aircraft"
+
+
+def _recording_freq_hz(row: dict[str, Any]) -> tuple[int | None, str]:
+    """(frequency the recording was captured at, where that came from)."""
+    name = Path(row["path"]).name
+    match = _KHZ_IN_NAME.search(name)
+    if match:
+        return int(match.group(1)) * 1000, "filename"
+    if row.get("demod_freq_hz"):
+        return int(row["demod_freq_hz"]), "capture"
+    match = _CAPTURE_HZ_SUFFIX.search(str(row.get("capture_id") or ""))
+    if match:
+        return int(match.group(1)), "capture id"
+    if row.get("freq_hz"):
+        return int(row["freq_hz"]), "episode freq (can drift)"
+    return None, ""
+
+
+def _audio_artifact_rows() -> list[dict[str, Any]]:
+    """Every stored audio artifact with the episode fields needed to date it."""
+    with store.connect() as conn:
+        return [dict(row) for row in conn.execute(
+            "SELECT a.id AS artifact_id, a.episode_id, a.kind, a.path, a.bytes, a.created_at,"
+            " e.freq_hz, e.demod_freq_hz, e.capture_id, e.decode_type, e.decode_status,"
+            " e.decoded_summary, e.likely, e.voice_verdict, e.voice_speech_pct,"
+            " e.voice_max_prob, e.source"
+            " FROM artifacts a JOIN episodes e ON e.id = a.episode_id"
+            " WHERE a.purged = 0 AND a.kind LIKE 'audio-%'"
+            " ORDER BY a.created_at DESC, a.id DESC")]
+
+
+def recordings_at(freq_hz: int, *, tol_hz: int | None = None,
+                  limit: int = 200) -> tuple[int, list[dict[str, Any]]]:
+    """All audio recordings captured at one frequency, newest first.
+
+    Returns (total matched, up to `limit` rows). ADS-B aircraft rows are excluded:
+    they have their own page and never carry audio.
+    """
+    tol = REC_TOLERANCE_HZ if tol_hz is None else int(tol_hz)
+    matched: list[dict[str, Any]] = []
+    for row in _audio_artifact_rows():
+        if _is_adsb(row):
+            continue
+        hz, how = _recording_freq_hz(row)
+        if hz is None or abs(hz - int(freq_hz)) > tol:
+            continue
+        row["recording_freq_hz"] = hz
+        row["freq_from"] = how
+        matched.append(row)
+    return len(matched), matched[:max(1, int(limit))]
+
+
+def _recording_transcript(row: dict[str, Any]) -> str:
+    """The transcript written for THIS clip, matched on the capture stamp.
+
+    Scanner segments write transcript-<kHz>-<stamp>.txt next to the audio with the
+    same <stamp>, so the text belongs to the file the player serves. Episode-level
+    capture.json only describes the newest capture and would mislabel older clips.
+    """
+    stamp = _STAMP_IN_NAME.search(Path(row["path"]).name)
+    if not stamp:
+        return ""
+    for candidate in Path(row["path"]).parent.glob(f"transcript-*{stamp.group(1)}.txt"):
+        try:
+            return candidate.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            return ""
+    return ""
+
+
+def _size_text(num: int | None) -> str:
+    try:
+        value = float(num or 0)
+    except (TypeError, ValueError):
+        return "-"
+    if value >= 1e6:
+        return f"{value / 1e6:.1f} MB"
+    return f"{value / 1e3:.0f} kB"
+
+
+def _recording_heard(row: dict[str, Any]) -> str:
+    """What the lane heard in this clip: transcript, decoded frame, or VAD verdict."""
+    text = _recording_transcript(row)
+    if text:
+        return f'<span class="pill dec">transcript</span> {esc(text[:220])}'
+    if row.get("decode_status") == "decoded" and row.get("decoded_summary"):
+        return f'<span class="pill dec">{esc(row.get("decode_type") or "decoded")}</span> ' \
+               f'{esc(row["decoded_summary"])[:220]}'
+    verdict = (row.get("voice_verdict") or "").lower()
+    label = {
+        "voice": f'voice {float(row.get("voice_speech_pct") or 0):.0f}% of frames',
+        "uncertain": "voice uncertain",
+        "none": "no voice detected",
+    }.get(verdict, "")
+    if label:
+        return f'<span class="pill">{esc(label)}</span>'
+    return f'<span class="muted">{esc(row.get("likely") or "not classified")}</span>'
+
+
+def render_recordings(freq_hz: int, label: str = "", limit: int = 200) -> str:
+    total, rows = recordings_at(freq_hz, limit=limit)
+    heading = f"{mhz(freq_hz)} MHz"
+    title_line = f"<b>{esc(label)}</b>" if label else ""
+
+    if rows:
+        body_rows = "".join(
+            f'<tr><td class="num">{esc(store.local_iso(row["created_at"]) if row.get("created_at") else "-")}</td>'
+            f'<td class="num">{mhz(row["recording_freq_hz"])} MHz</td>'
+            f'<td>{esc(REC_MODES.get(row["kind"], row["kind"]))}</td>'
+            f'<td class="num">{_size_text(row.get("bytes"))}</td>'
+            f'<td>{_recording_heard(row)}</td>'
+            f'<td><audio controls preload="none" '
+            f'src="/signals/artifact/{int(row["episode_id"])}/{esc(Path(row["path"]).name)}"></audio> '
+            f'<a class="btn" href="/signals/{int(row["episode_id"])}">signal page</a></td></tr>'
+            for row in rows
+        )
+        table = (
+            "<table><thead><tr><th>Recorded (ET)</th><th>Frequency</th><th>Mode</th>"
+            "<th>Size</th><th>What it heard</th><th>Listen</th></tr></thead>"
+            f"<tbody>{body_rows}</tbody></table>"
+        )
+    else:
+        table = ('<div class="empty">No audio stored at this frequency yet. Either no lane has '
+                 'captured it since its last pass, or the audio was evicted by the '
+                 f'{store.RETENTION_DAYS}-day retention window.</div>')
+
+    shown = "" if total <= len(rows) else (
+        f' · newest {len(rows)} shown · '
+        f'<a href="/recordings?{urlencode({"freq_hz": freq_hz, "label": label, "limit": min(1000, total)})}">'
+        f'show all {total}</a>'
+    )
+    body = f"""
+<div class="blockHead"><h2>RECORDINGS AT {esc(heading)}</h2>
+  <div class="meta">{total} stored{shown}</div></div>
+<div class="panel"><h3>{title_line or "Everything captured here"}</h3>{table}
+  <div class="muted" style="font-size:12.5px">One row per audio artifact. Frequency is the
+  frequency the clip was captured at (filename kHz, then the capture's own tuning) within
+  ±{REC_TOLERANCE_HZ / 1000:.1f} kHz — not the episode's mutable <i>freq_hz</i>, which the sweep
+  rewrites. ADS-B aircraft rows are excluded; they live on the ADS-B page. Audio is kept for
+  {store.RETENTION_DAYS} days from its last activity.</div>
+  <div class="labelRow"><a class="btn" href="/watchlist">← back to watchlist</a>
+  <a class="btn" href="/signals/table?fmin={freq_hz / 1e6:.3f}&fmax={freq_hz / 1e6:.3f}">related signals in the table</a></div>
+</div>"""
+    return shell(f"RF Monitor · recordings at {heading}", body, active="watchlist")
+
+
 def render_detail(episode: dict[str, Any]) -> str:
     artifacts = {a["kind"]: a for a in episode.get("artifacts", [])}
     features = {}
@@ -588,6 +758,20 @@ def render_detail(episode: dict[str, Any]) -> str:
         else:
             media.append('<div class="panel"><h3>Sample</h3><div class="empty">No capture stored for this signal yet — '
                          'it has not been picked up by the characterizer.</div></div>')
+
+    # Same-frequency history: this episode is one capture, the operator usually wants
+    # every clip captured at that frequency. Keyed on the capture tuning, not freq_hz.
+    detail_freq = int(episode.get("demod_freq_hz") or episode.get("freq_hz") or 0)
+    if detail_freq:
+        same_total, _ = recordings_at(detail_freq, limit=1)
+        if same_total > 1:
+            media.append(
+                f'<div class="panel"><h3>Recordings at this frequency</h3>'
+                f'<a class="btn" href="/recordings?{urlencode({"freq_hz": detail_freq})}">'
+                f'all {same_total} recordings at {mhz(detail_freq)} MHz →</a>'
+                f'<div class="muted" style="font-size:12px">Same-frequency history across '
+                f'episodes, not just this one.</div></div>'
+            )
 
     if episode.get("decode_status") == "decoded":
         media.append(f'<div class="panel"><h3>Decoded</h3><pre class="text">{esc(episode.get("decoded_summary"))}</pre></div>')
@@ -877,25 +1061,67 @@ def signals_label(episode_id: int, request: Request, label: str = Query("known")
 # --------------------------------------------------------------------------- #
 # watchlist
 # --------------------------------------------------------------------------- #
+def _recording_counts(freqs: list[int]) -> dict[int, int]:
+    """Recordings stored per watchlist frequency, from one pass over the audio tree."""
+    counts = {int(f): 0 for f in freqs}
+    if not counts:
+        return counts
+    tol = REC_TOLERANCE_HZ
+    for row in _audio_artifact_rows():
+        if _is_adsb(row):
+            continue
+        hz, _how = _recording_freq_hz(row)
+        if hz is None:
+            continue
+        for freq in counts:
+            if abs(hz - freq) <= tol:
+                counts[freq] += 1
+    return counts
+
+
 def render_watchlist(message: str = "") -> str:
     rf_watchlist.seed_defaults()
     entries = rf_watchlist.list_entries()
     radios = rf_watchlist.radio_status()
+    counts = _recording_counts([int(e["freq_hz"]) for e in entries
+                                if (e.get("decoder") or "").lower() != "adsb"])
+
+    def serving(r: dict[str, Any]) -> str:
+        assigned = r.get("assigned") or []
+        if not assigned:
+            return "—"
+        labels = ", ".join(esc(x.get("label") or f"{float(x['freq_hz']) / 1e6:.3f} MHz")
+                           for x in assigned[:3])
+        extra = f" +{len(assigned) - 3} more" if len(assigned) > 3 else ""
+        return labels + extra
 
     radio_rows = "".join(
         f"<tr><td>{esc(r['name'])}</td><td>{esc(r['kind'])}</td><td>{esc(r['duty'])}</td>"
-        f"<td>{esc(((r.get('assigned') or {}).get('label')) or '—')}</td>"
+        f"<td>{esc(r.get('serial') or '—')}</td><td>{esc(r.get('role') or '')}</td>"
+        f"<td>{serving(r)}</td>"
         f"<td>{'free' if r['free'] else ('in use' if r.get('assigned') else 'not a parked slot')}</td></tr>"
         for r in radios
     )
+
+    def freq_cell(e: dict[str, Any]) -> str:
+        if (e.get("decoder") or "").lower() == "adsb":
+            return (f'<td class="num">{esc(mhz(e["freq_hz"]))}'
+                    f'<div class="muted" style="font-size:11.5px"><a href="/adsb">aircraft list →</a></div></td>')
+        n = counts.get(int(e["freq_hz"]), 0)
+        return (f'<td class="num"><a href="/watchlist/{int(e["id"])}/recordings">{esc(mhz(e["freq_hz"]))} MHz</a>'
+                f'<div class="muted" style="font-size:11.5px">{n} recordings</div></td>')
+
     if entries:
         entry_rows = "".join(
-            f"<tr><td>{e['id']}</td><td>{esc(mhz(e['freq_hz']))}</td><td>{esc(e['label'] or '')}</td>"
-            f"<td>{esc(e['decoder'] or '')}</td><td>{esc(e['mode'])}</td>"
-            f"<td>{esc(e['radio'] or 'unassigned')}</td><td>{'yes' if e['enabled'] else 'no'}</td>"
-            f"<td class=\"muted\">{esc((e['notes'] or '')[:80])}</td>"
-            f"<td><a class=\"btn\" href=\"/watchlist/{e['id']}/toggle\">{'disable' if e['enabled'] else 'enable'}</a> "
-            f"<a class=\"btn\" href=\"/watchlist/{e['id']}/remove\">remove</a></td></tr>"
+            "<tr>"
+            + f"<td>{e['id']}</td>"
+            + freq_cell(e)
+            + f"<td>{esc(e['label'] or '')}</td>"
+            + f"<td>{esc(e['decoder'] or '')}</td><td>{esc(e['mode'])}</td>"
+            + f"<td>{esc(e['radio'] or 'unassigned')}</td><td>{'yes' if e['enabled'] else 'no'}</td>"
+            + f'<td class="muted">{esc((e["notes"] or "")[:80])}</td>'
+            + f'<td><a class="btn" href="/watchlist/{e["id"]}/toggle">{ "disable" if e["enabled"] else "enable" }</a> '
+            + f'<a class="btn" href="/watchlist/{e["id"]}/remove">remove</a></td></tr>'
             for e in entries
         )
         entry_table = (
@@ -911,7 +1137,11 @@ def render_watchlist(message: str = "") -> str:
     body = f"""
 <div class="blockHead"><h2>WATCHLIST</h2><div class="meta">{len(entries)} entries</div></div>
 {message_html}
-<div class="panel"><h3>Frequencies to listen to</h3>{entry_table}</div>
+<div class="panel"><h3>Frequencies to listen to</h3>{entry_table}
+  <div class="muted" style="font-size:12.5px">Click a frequency to see every recording stored for it
+  (±{REC_TOLERANCE_HZ / 1000:.1f} kHz, matched on the frequency each clip was captured at). ADS-B goes to the
+  aircraft page instead — it records aircraft, not audio.</div>
+</div>
 <div class="panel"><h3>Add a frequency by hand</h3>
   <form method="get" action="/watchlist/add" class="labelRow">
     <input name="freq_mhz" placeholder="frequency in MHz, e.g. 144.390" size="26" />
@@ -920,11 +1150,18 @@ def render_watchlist(message: str = "") -> str:
   </form>
 </div>
 <div class="panel"><h3>Radios</h3>
-  <table><thead><tr><th>Radio</th><th>Kind</th><th>Duty</th><th>Assigned to</th><th>State</th></tr></thead>
+  <table><thead><tr><th>Radio</th><th>Kind</th><th>Duty</th><th>Serial</th><th>Role in the house</th>
+  <th>Watchlist entries naming it</th><th>State</th></tr></thead>
   <tbody>{radio_rows}</tbody></table>
-  <div class="muted" style="font-size:12.5px">A parked entry needs a radio with duty <i>parked</i>. When none is free the entry is still recorded, with no radio — intent kept, lane not pretended.</div>
+  <div class="muted" style="font-size:12.5px">Duty is what a radio can be asked to do: <i>parked</i> means
+  it can be held on one frequency, <i>scan</i>/<i>capture</i> are sweep-side jobs, <i>adsb</i> is the dedicated
+  1090 MHz dongle, <i>share</i> is an on-demand LAN <code>rtl_tcp</code> feed. A parked entry needs a radio with
+  duty <i>parked</i>; when none is free the entry is still recorded, with no radio — intent kept, lane not
+  pretended. Serial is the USB identity the lanes actually pin, so a replug cannot move a role to the wrong
+  dongle. “Naming it” is intent, not proof: the scanner serves every enabled parked entry in turn.</div>
 </div>"""
     return shell("RF Monitor · watchlist", body, active="watchlist")
+
 
 
 @router.get("/watchlist", response_class=HTMLResponse)
@@ -971,6 +1208,33 @@ def watchlist_remove(entry_id: int) -> RedirectResponse:
         raise HTTPException(404, "no such watchlist entry")
     rf_watchlist.remove_entry(int(entry_id))
     return RedirectResponse("/watchlist?" + urlencode({"message": f"removed {entry.get('label')}"}), status_code=303)
+
+
+@router.get("/watchlist/{entry_id}/recordings")
+def watchlist_recordings(entry_id: int) -> RedirectResponse:
+    """Drill-down: every recording stored for this watchlist frequency.
+
+    ADS-B has no audio recordings - clicking it should land on the aircraft page,
+    not on an empty list.
+    """
+    entry = rf_watchlist.get_entry(int(entry_id))
+    if entry is None:
+        raise HTTPException(404, "no such watchlist entry")
+    if (entry.get("decoder") or "").lower() == "adsb":
+        return RedirectResponse("/adsb", status_code=303)
+    query: dict[str, Any] = {"freq_hz": int(entry["freq_hz"])}
+    if entry.get("label"):
+        query["label"] = entry["label"]
+    return RedirectResponse("/recordings?" + urlencode(query), status_code=303)
+
+
+@router.get("/recordings", response_class=HTMLResponse)
+def recordings_page(freq_hz: int = Query(...), label: str = Query(""),
+                    limit: int = Query(200)) -> str:
+    if not 1_000_000 <= int(freq_hz) <= 6_000_000_000:
+        raise HTTPException(400, "frequency outside the radio's range")
+    return render_recordings(int(freq_hz), label=label.strip(),
+                             limit=max(1, min(1000, int(limit))))
 
 
 # --------------------------------------------------------------------------- #
