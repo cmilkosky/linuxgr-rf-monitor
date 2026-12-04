@@ -124,7 +124,23 @@ button:hover { border-color:var(--accent); }
 .evidence { margin:0; padding-left:18px; line-height:1.6; font-size:13.5px; }
 .evidence li { margin-bottom:3px; }
 img.spec { width:100%; max-width:1000px; border:1px solid var(--line); border-radius:8px; background:#0c1013; }
-audio { width:100%; max-width:520px; display:block; margin:6px 0 12px; }
+/* Custom audio player: Chrome collapses the native control set to a tiny pill
+   in a narrow table cell, so the play triangle and time disappear. These
+   controls are explicit and keep a 32 px play button no matter the cell width. */
+.player { display:flex; align-items:center; gap:8px; margin:3px 0 6px; min-width:240px; }
+.player .playBtn { width:32px; height:32px; flex:0 0 32px; padding:0; border-radius:50%;
+                   border:1px solid #39758f; background:#1d4050; display:flex;
+                   align-items:center; justify-content:center; }
+.player .playBtn svg { width:13px; height:13px; fill:#e8eef2; }
+.player .playBtn:hover { background:#24536b; border-color:var(--accent); }
+.player .playBtn:disabled { opacity:.5; }
+.player .time, .player .dur { font-size:12px; color:var(--muted); font-variant-numeric:tabular-nums;
+                              flex:0 0 auto; }
+.player .time { min-width:42px; text-align:right; }
+.player .dur { min-width:42px; }
+.player .seek { flex:1 1 110px; min-width:90px; padding:0; height:16px; border-color:#35424c;
+                background:transparent; accent-color:var(--accent); }
+audio { display:none; }
 pre.text { background:#0c1013; border:1px solid var(--line); border-radius:8px; padding:10px;
            white-space:pre-wrap; word-break:break-word; font-size:13px; }
 .kv { display:grid; grid-template-columns:220px 1fr; gap:4px 12px; font-size:13px; }
@@ -132,6 +148,70 @@ pre.text { background:#0c1013; border:1px solid var(--line); border-radius:8px; 
 .muted { color:var(--muted); }
 .labelRow { display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin-top:10px; }
 """
+
+
+# --------------------------------------------------------------------------- #
+# audio player (explicit controls, not the browser's collapsible native set)
+# --------------------------------------------------------------------------- #
+PLAYER_JS = r"""
+(() => {
+  const PLAY = '<svg viewBox="0 0 12 12" aria-hidden="true"><path d="M3.2 1.1 L10.4 6 L3.2 10.9 Z"/></svg>';
+  const PAUSE = '<svg viewBox="0 0 12 12" aria-hidden="true"><rect x="2.6" y="1.4" width="2.6" height="9.2"/><rect x="6.8" y="1.4" width="2.6" height="9.2"/></svg>';
+  const fmt = (s) => { s = Math.max(0, Math.floor(s || 0)); return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0'); };
+  document.querySelectorAll('.player').forEach((p) => {
+    const btn = p.querySelector('.playBtn');
+    const seek = p.querySelector('.seek');
+    const time = p.querySelector('.time');
+    const dur = p.querySelector('.dur');
+    let au = null;
+    const ensure = () => {
+      if (!au) {
+        au = new Audio(p.dataset.src);
+        au.preload = 'none';
+        au.addEventListener('loadedmetadata', () => { dur.textContent = fmt(au.duration); });
+        au.addEventListener('timeupdate', () => {
+          time.textContent = fmt(au.currentTime);
+          if (au.duration) seek.value = (au.currentTime / au.duration) * 100;
+        });
+        au.addEventListener('ended', () => { btn.innerHTML = PLAY; btn.setAttribute('aria-label', 'Play'); seek.value = 0; });
+        au.addEventListener('error', () => { dur.textContent = 'unavailable'; btn.disabled = true; });
+      }
+      return au;
+    };
+    btn.addEventListener('click', () => {
+      const a = ensure();
+      if (a.paused) {
+        // A rejected play() is usually the browser's autoplay policy (no user
+        // gesture), not a broken file - keep the file labelled and go back to Play.
+        a.play().catch(() => { btn.innerHTML = PLAY; btn.setAttribute('aria-label', 'Play'); });
+        btn.innerHTML = PAUSE;
+        btn.setAttribute('aria-label', 'Pause');
+      } else {
+        a.pause();
+        btn.innerHTML = PLAY;
+        btn.setAttribute('aria-label', 'Play');
+      }
+    });
+    seek.addEventListener('input', () => {
+      const a = ensure();
+      if (a.duration) a.currentTime = (seek.value / 100) * a.duration;
+    });
+  });
+})();
+"""
+
+
+def audio_player(episode_id: int, name: str) -> str:
+    """One explicit play button + seek bar + time readout."""
+    src = esc(f"/signals/artifact/{int(episode_id)}/{name}")
+    return (
+        f'<div class="player" data-src="{src}">'
+        '<button class="playBtn" type="button" aria-label="Play">'
+        '<svg viewBox="0 0 12 12" aria-hidden="true"><path d="M3.2 1.1 L10.4 6 L3.2 10.9 Z"/></svg>'
+        '</button><span class="time">0:00</span>'
+        '<input class="seek" type="range" min="0" max="100" value="0" step="0.1" aria-label="Seek">'
+        '<span class="dur">--:--</span></div>'
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -237,6 +317,7 @@ def shell(title: str, body: str, *, active: str = "signals", refresh: int = 0) -
   </nav>
 </header>
 <main>{body}</main>
+<script>{PLAYER_JS}</script>
 </body></html>"""
 
 
@@ -617,8 +698,7 @@ def render_recordings(freq_hz: int, label: str = "", limit: int = 200) -> str:
             f'<td>{esc(REC_MODES.get(row["kind"], row["kind"]))}</td>'
             f'<td class="num">{_size_text(row.get("bytes"))}</td>'
             f'<td>{_recording_heard(row)}</td>'
-            f'<td><audio controls preload="none" '
-            f'src="/signals/artifact/{int(row["episode_id"])}/{esc(Path(row["path"]).name)}"></audio> '
+            f'<td>{audio_player(row["episode_id"], Path(row["path"]).name)}'
             f'<a class="btn" href="/signals/{int(row["episode_id"])}">signal page</a></td></tr>'
             for row in rows
         )
@@ -827,7 +907,7 @@ def render_detail(episode: dict[str, Any]) -> str:
                     capture_bundle = {}
             audio_bits.append(
                 f'<div><strong>{label}</strong> demodulated audio'
-                f'<audio controls preload="none" src="/signals/artifact/{int(episode["id"])}/{esc(name)}"></audio></div>'
+                f'{audio_player(episode["id"], name)}</div>'
             )
     if audio_bits:
         media.append('<div class="panel"><h3>Audio sample</h3>' + "".join(audio_bits) +
