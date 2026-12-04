@@ -155,10 +155,9 @@ check("ADS-B page has no audio list for 1090",
 rf_watchlist.add_entry(144_390_000, label="APRS", decoder="aprs")
 aprs = rf_watchlist.entry_for_freq(144_390_000)
 page = signals_web.render_watchlist()
-check("watchlist links the APRS frequency to its recordings",
-      f'/watchlist/{aprs["id"]}/recordings' in page)
-check("watchlist reports the recording count",
-      "2 recordings" in page)
+check("APRS links to the packet view, not the recording list",
+      "/data?freq_hz=144390000" in page and "decoder=aprs" in page
+      and f'/watchlist/{aprs["id"]}/recordings' not in page)
 adsb = rf_watchlist.entry_for_freq(1_090_000_000)
 check("watchlist does not link ADS-B to recordings",
       f'/watchlist/{adsb["id"]}/recordings' not in page and 'href="/adsb"' in page)

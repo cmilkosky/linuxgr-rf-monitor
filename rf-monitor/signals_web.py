@@ -652,6 +652,120 @@ def render_recordings(freq_hz: int, label: str = "", limit: int = 200) -> str:
     return shell(f"RF Monitor · recordings at {heading}", body, active="watchlist")
 
 
+# --------------------------------------------------------------------------- #
+# decoded data at one frequency (APRS / AX.25 packets)
+# --------------------------------------------------------------------------- #
+# APRS is packet data: the audio is just the 1200 Bd AFSK carrier, so a
+# recordings list is the wrong drill-down. The decoder already stores the frame
+# text in episodes.decoded_summary, e.g.
+#   NFM audio 5.0s @ 144.390 MHz (+10 dB; AFSK1200: fm N2ARC-0 to APJYC1-0 via
+#   WIDE1-1 UI^ pid=F0 =4019.39N/07438.29W+iGate ...)
+# so parse the frame out and show packets, not clips.
+APRS_FRAME_IN_SUMMARY = re.compile(r"AFSK\d+\s*:\s*(?P<frame>.+?)\)?\s*$", re.IGNORECASE)
+AX25_HEADER = re.compile(r"^fm\s+(?P<src>\S+)\s+to\s+(?P<dst>\S+)\s+via\s+(?P<path>\S+)\s+(?P<ftype>\S+)")
+APRS_POSITION = re.compile(
+    r"[=!](?P<lat>\d{2})(?P<latmin>\d{2}\.\d{2})(?P<ns>[NS])/"
+    r"(?P<lon>\d{3})(?P<lonmin>\d{2}\.\d{2})(?P<ew>[EW])"
+)
+# direwolf prints non-printable frame bytes as [0xEF] tokens, and a truncated
+# summary can end mid-token ([0xD) - strip both, plus stray \xNN and backslashes.
+AX25_BINARY_TOKEN = re.compile(r"\[0x[0-9A-Fa-f]{0,2}\]?|\\x[0-9A-Fa-f]{0,2}|\\\\")
+
+DATA_DECODERS = {"aprs": "APRS packets"}
+
+
+def parse_ax25(summary: str) -> dict[str, Any]:
+    """Source, destination, digipeater path, frame type and payload from one frame."""
+    match = APRS_FRAME_IN_SUMMARY.search(str(summary or ""))
+    if not match:
+        return {}
+    frame = match.group("frame").rstrip(")")
+    parsed: dict[str, Any] = {"frame": frame, "payload": frame}
+    header = AX25_HEADER.match(frame)
+    if header:
+        parsed.update(src=header.group("src"), dst=header.group("dst"),
+                      path=header.group("path"), ftype=header.group("ftype"))
+        parsed["payload"] = frame[header.end():].strip()
+    payload = parsed["payload"]
+    position = APRS_POSITION.search(payload)
+    if position:
+        parsed["lat"] = f"{int(position.group('lat'))}°{position.group('latmin')}′{position.group('ns')}"
+        parsed["lon"] = f"{int(position.group('lon'))}°{position.group('lonmin')}′{position.group('ew')}"
+        comment = AX25_BINARY_TOKEN.sub("·", payload[position.end():].lstrip("+-> ").strip())
+        parsed["comment"] = re.sub(r"(·\s*)+$", "", re.sub(r"·{2,}", "·", comment)).strip()
+    return parsed
+
+
+def decode_records(freq_hz: int, decoder: str, *, tol_hz: int | None = None) -> list[dict[str, Any]]:
+    """Decoded frames of one type stored at one frequency, newest first."""
+    tol = REC_TOLERANCE_HZ if tol_hz is None else int(tol_hz)
+    with store.connect() as conn:
+        return [dict(row) for row in conn.execute(
+            "SELECT e.id, e.freq_hz, e.demod_freq_hz, e.decode_type, e.decode_status,"
+            " e.decoded_summary, e.peak_snr_db, e.first_seen, e.last_seen, e.source,"
+            " (SELECT COUNT(*) FROM artifacts a WHERE a.episode_id = e.id AND a.purged = 0"
+            "    AND a.kind LIKE 'audio-%') AS clips"
+            " FROM episodes e"
+            " WHERE e.decode_type = ? AND e.decode_status = 'decoded'"
+            "   AND (abs(COALESCE(e.demod_freq_hz, -1) - ?) <= ?"
+            "        OR abs(COALESCE(e.freq_hz, -1) - ?) <= ?)"
+            " ORDER BY e.last_seen DESC",
+            (decoder, int(freq_hz), tol, int(freq_hz), tol))]
+
+
+def render_decode_data(freq_hz: int, decoder: str, label: str = "") -> str:
+    rows = decode_records(freq_hz, decoder)
+    clips, _ = recordings_at(freq_hz, limit=1)
+    heading = f"{mhz(freq_hz)} MHz"
+    title = DATA_DECODERS.get(decoder, decoder.upper())
+    label_line = f"<b>{esc(label)}</b> — " if label else ""
+    callsigns = sorted({parse_ax25(r.get("decoded_summary") or "").get("src") or "?"
+                        for r in rows})
+
+    if rows:
+        body_rows = []
+        for row in rows:
+            parsed = parse_ax25(row.get("decoded_summary") or "")
+            where = ""
+            if parsed.get("lat"):
+                where = f"{parsed['lat']} {parsed['lon']}"
+            detail = parsed.get("comment") or parsed.get("payload") or ""
+            body_rows.append(
+                f'<tr><td class="num">{esc(store.local_iso(row["first_seen"]))}</td>'
+                f'<td class="num"><b>{esc(parsed.get("src") or "?")}</b></td>'
+                f'<td class="num">{esc(parsed.get("dst") or "?")}</td>'
+                f'<td class="num">{esc(parsed.get("path") or "—")}</td>'
+                f'<td>{esc(parsed.get("ftype") or "—")}</td>'
+                f'<td>{esc(where)}{(" · " + esc(detail[:160])) if detail else ""}</td>'
+                f'<td class="num">{snr_text(row.get("peak_snr_db"))}</td>'
+                f'<td><a class="btn" href="/signals/{int(row["id"])}">signal page</a></td></tr>'
+            )
+        table = (
+            "<table><thead><tr><th>Recorded (ET)</th><th>From</th><th>To</th><th>Via</th>"
+            "<th>Frame</th><th>Position / content</th><th>SNR</th><th></th></tr></thead>"
+            f"<tbody>{''.join(body_rows)}</tbody></table>"
+        )
+        heard = f" · heard: {esc(', '.join(callsigns))}" if callsigns else ""
+    else:
+        table = ('<div class="empty">No decoded frames stored for this frequency yet. '
+                 'The lane captured audio but nothing parsed into a packet.</div>')
+        heard = ""
+
+    body = f"""
+<div class="blockHead"><h2>{esc(title.upper())} AT {esc(heading)}</h2>
+  <div class="meta">{len(rows)} decoded packet(s) · {clips} audio capture(s) at this frequency{heard}</div></div>
+<div class="panel"><h3>{label_line or "Packets heard here"}</h3>{table}
+  <div class="muted" style="font-size:12.5px">One row per decoded frame, newest first. The audio
+  behind it is only the 1200 Bd AFSK carrier, so it is not listed as a recording. Frames are matched
+  on the frequency they were captured at (±{REC_TOLERANCE_HZ / 1000:.1f} kHz). The watchlist scanner
+  dwells ~5 s per ~40 s cycle, so short APRS bursts are easily missed: a dedicated long-dwell
+  listener on one dongle hears far more than these passes do.</div>
+  <div class="labelRow"><a class="btn" href="/watchlist">← back to watchlist</a></div>
+</div>"""
+    return shell(f"RF Monitor · {title} at {heading}", body, active="watchlist")
+
+
+
 def render_detail(episode: dict[str, Any]) -> str:
     artifacts = {a["kind"]: a for a in episode.get("artifacts", [])}
     features = {}
@@ -760,18 +874,31 @@ def render_detail(episode: dict[str, Any]) -> str:
                          'it has not been picked up by the characterizer.</div></div>')
 
     # Same-frequency history: this episode is one capture, the operator usually wants
-    # every clip captured at that frequency. Keyed on the capture tuning, not freq_hz.
+    # every clip/frame captured at that frequency. Keyed on the capture tuning, not freq_hz.
+    # APRS is packet data - point at the packet view, not the audio list.
     detail_freq = int(episode.get("demod_freq_hz") or episode.get("freq_hz") or 0)
+    detail_decoder = (episode.get("decode_type") or "").lower()
     if detail_freq:
-        same_total, _ = recordings_at(detail_freq, limit=1)
-        if same_total > 1:
-            media.append(
-                f'<div class="panel"><h3>Recordings at this frequency</h3>'
-                f'<a class="btn" href="/recordings?{urlencode({"freq_hz": detail_freq})}">'
-                f'all {same_total} recordings at {mhz(detail_freq)} MHz →</a>'
-                f'<div class="muted" style="font-size:12px">Same-frequency history across '
-                f'episodes, not just this one.</div></div>'
-            )
+        if detail_decoder in DATA_DECODERS:
+            frames = decode_records(detail_freq, detail_decoder)
+            if len(frames) > 1:
+                media.append(
+                    f'<div class="panel"><h3>Packets at this frequency</h3>'
+                    f'<a class="btn" href="/data?{urlencode({"freq_hz": detail_freq, "decoder": detail_decoder})}">'
+                    f'all {len(frames)} decoded {esc(DATA_DECODERS[detail_decoder])} at {mhz(detail_freq)} MHz →</a>'
+                    f'<div class="muted" style="font-size:12px">Same-frequency packet history, not just '
+                    f'this episode.</div></div>'
+                )
+        else:
+            same_total, _ = recordings_at(detail_freq, limit=1)
+            if same_total > 1:
+                media.append(
+                    f'<div class="panel"><h3>Recordings at this frequency</h3>'
+                    f'<a class="btn" href="/recordings?{urlencode({"freq_hz": detail_freq})}">'
+                    f'all {same_total} recordings at {mhz(detail_freq)} MHz →</a>'
+                    f'<div class="muted" style="font-size:12px">Same-frequency history across '
+                    f'episodes, not just this one.</div></div>'
+                )
 
     if episode.get("decode_status") == "decoded":
         media.append(f'<div class="panel"><h3>Decoded</h3><pre class="text">{esc(episode.get("decoded_summary"))}</pre></div>')
@@ -1104,9 +1231,17 @@ def render_watchlist(message: str = "") -> str:
     )
 
     def freq_cell(e: dict[str, Any]) -> str:
-        if (e.get("decoder") or "").lower() == "adsb":
+        decoder = (e.get("decoder") or "").lower()
+        if decoder == "adsb":
             return (f'<td class="num">{esc(mhz(e["freq_hz"]))}'
                     f'<div class="muted" style="font-size:11.5px"><a href="/adsb">aircraft list →</a></div></td>')
+        if decoder == "aprs":
+            packets = decode_records(int(e["freq_hz"]), "aprs")
+            query = {"freq_hz": int(e["freq_hz"]), "decoder": "aprs"}
+            if e.get("label"):
+                query["label"] = e["label"]
+            return (f'<td class="num"><a href="/data?{urlencode(query)}">{esc(mhz(e["freq_hz"]))} MHz</a>'
+                    f'<div class="muted" style="font-size:11.5px">{len(packets)} packets</div></td>')
         n = counts.get(int(e["freq_hz"]), 0)
         return (f'<td class="num"><a href="/watchlist/{int(e["id"])}/recordings">{esc(mhz(e["freq_hz"]))} MHz</a>'
                 f'<div class="muted" style="font-size:11.5px">{n} recordings</div></td>')
@@ -1138,9 +1273,10 @@ def render_watchlist(message: str = "") -> str:
 <div class="blockHead"><h2>WATCHLIST</h2><div class="meta">{len(entries)} entries</div></div>
 {message_html}
 <div class="panel"><h3>Frequencies to listen to</h3>{entry_table}
-  <div class="muted" style="font-size:12.5px">Click a frequency to see every recording stored for it
-  (±{REC_TOLERANCE_HZ / 1000:.1f} kHz, matched on the frequency each clip was captured at). ADS-B goes to the
-  aircraft page instead — it records aircraft, not audio.</div>
+  <div class="muted" style="font-size:12.5px">Click a frequency to see what is stored for it —
+  recordings for voice/weather channels, packets for APRS (±{REC_TOLERANCE_HZ / 1000:.1f} kHz, matched on the
+  frequency each capture ran at). ADS-B goes to the aircraft page instead; APRS is packet data, so its audio
+  carrier is not listed as a recording.</div>
 </div>
 <div class="panel"><h3>Add a frequency by hand</h3>
   <form method="get" action="/watchlist/add" class="labelRow">
@@ -1215,17 +1351,33 @@ def watchlist_recordings(entry_id: int) -> RedirectResponse:
     """Drill-down: every recording stored for this watchlist frequency.
 
     ADS-B has no audio recordings - clicking it should land on the aircraft page,
-    not on an empty list.
+    not on an empty list. APRS is packet data, so it lands on the packet view.
     """
     entry = rf_watchlist.get_entry(int(entry_id))
     if entry is None:
         raise HTTPException(404, "no such watchlist entry")
-    if (entry.get("decoder") or "").lower() == "adsb":
+    decoder = (entry.get("decoder") or "").lower()
+    if decoder == "adsb":
         return RedirectResponse("/adsb", status_code=303)
-    query: dict[str, Any] = {"freq_hz": int(entry["freq_hz"])}
+    if decoder in DATA_DECODERS:
+        query: dict[str, Any] = {"freq_hz": int(entry["freq_hz"]), "decoder": decoder}
+        if entry.get("label"):
+            query["label"] = entry["label"]
+        return RedirectResponse("/data?" + urlencode(query), status_code=303)
+    query = {"freq_hz": int(entry["freq_hz"])}
     if entry.get("label"):
         query["label"] = entry["label"]
     return RedirectResponse("/recordings?" + urlencode(query), status_code=303)
+
+
+@router.get("/data", response_class=HTMLResponse)
+def data_page(freq_hz: int = Query(...), decoder: str = Query(...), label: str = Query("")) -> str:
+    decoder_key = decoder.strip().lower()
+    if decoder_key not in DATA_DECODERS:
+        raise HTTPException(400, f"no data view for decoder '{decoder_key}'")
+    if not 1_000_000 <= int(freq_hz) <= 6_000_000_000:
+        raise HTTPException(400, "frequency outside the radio's range")
+    return render_decode_data(int(freq_hz), decoder_key, label.strip())
 
 
 @router.get("/recordings", response_class=HTMLResponse)
